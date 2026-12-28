@@ -1592,6 +1592,70 @@ class CentralTests(unittest.TestCase):
         self.snapshot(another, "20.00")
         self.assertEqual(self.state()["reports"][0]["remaining_usd"], "118.00")
 
+    def test_later_manual_work_cannot_erase_expired_cycle_quota_failure(self):
+        self.select()
+        self.api("/settings", dict(version=1, duration_hours=1), "PATCH")
+        self.now += timedelta(minutes=1)
+        self.app.tick()
+        alice = self.worker("alice", quota="failed")
+        self.assertEqual(alice.step(), "QUOTA_ERROR")
+        first = self.state()["reports"][0]
+        self.assertEqual(first["unreadable_accounts"], 1)
+        self.now += timedelta(hours=2)
+        self.app.tick()
+        self.sign_in()
+        self.assertEqual(self.state()["jobs"][0]["state"], "WAITING")
+        self.select("reports")
+        alice.mocks.pop("quota")
+        self.drain(alice, self.start(repo_id="reports"))
+        reports = self.state()["reports"]
+        self.assertEqual([r["unreadable_accounts"] for r in reports], [0, 1])
+        self.now += timedelta(days=3)
+        self.app.tick()
+        self.sign_in()
+        weekly = self.state()["weekly"][0]
+        self.assertEqual(weekly["cycle_id"], first["cycle_id"])
+        self.assertEqual(weekly["unreadable_accounts"], 1)
+
+    def test_final_verification_read_error_counts_in_original_report(self):
+        self.select()
+        self.now += timedelta(minutes=1)
+        self.app.tick()
+        alice = self.worker("alice")
+        post = alice.client.post
+        def fail_last_lookup(path, body, **kwargs):
+            result = post(path, body, **kwargs)
+            if path.endswith("/result") and alice.task["phase"] == "VERIFY":
+                alice.mocks["quota"] = "failed"
+            return result
+        alice.client.post = fail_last_lookup
+        self.drain(alice, self.state()["jobs"][0]["job_id"])
+        state = self.state()
+        self.assertEqual(len(state["mrs"]), 1)
+        worker = state["workers"][0]
+        self.assertEqual(worker["reason"], "QUOTA_ERROR")
+        self.assertFalse(worker["quota_valid"])
+        self.assertIsNotNone(worker["observed_at"])
+        self.assertEqual(state["reports"][0]["unreadable_accounts"], 1)
+        self.now += timedelta(days=3)
+        self.app.tick()
+        self.sign_in()
+        self.assertEqual(self.state()["weekly"][0]["unreadable_accounts"], 1)
+
+    def test_same_cycle_recovery_clears_only_that_accounts_failure(self):
+        self.select()
+        self.start()
+        a = self.worker("alice")
+        b = self.worker("bob")
+        self.snapshot(a, "invalid")
+        self.snapshot(a, "invalid", seq=2)
+        self.snapshot(b, "invalid")
+        self.assertEqual(self.state()["reports"][0]["unreadable_accounts"], 2)
+        self.snapshot(a, "0.00", seq=3)
+        self.assertEqual(self.state()["reports"][0]["unreadable_accounts"], 1)
+        self.snapshot(b, seq=2)
+        self.assertEqual(self.state()["reports"][0]["unreadable_accounts"], 0)
+
     def test_unsafe_candidate_cannot_reach_gitlab(self):
         w = self.worker()
         self.select(scenario="unsafe")

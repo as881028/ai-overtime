@@ -125,35 +125,27 @@ class Dispatch:
         if valid:
             w["last_snapshot_id"] = sid
         eligible = valid and self.balance(w) > 0
-        # Non-winners participate too. A final reading may arrive after the
-        # job has changed hands, when the old device is no longer eligible.
-        for job in self.eligible_jobs(w):
-            cycle = self.db["cycles"][job["cycle_id"]]
-            if eligible:
-                self.starting_balance(w, job, row)
-            if not valid:
-                cycle.setdefault("unreadable", {})[w["subject"]] = True
-            else:
+        # Before claiming, a reading belongs to the cycles the device can
+        # compete for. During and after a lease it belongs only to its attempt,
+        # even if the job has been delivered or another worker has taken over.
+        aid = data.get("attempt_id")
+        if aid is None:
+            cycles = {j["cycle_id"] for j in self.eligible_jobs(w)}
+        else:
+            attempt = self.db["attempts"].get(aid) if isinstance(aid, str) else None
+            cycles = ({attempt["cycle_id"]} if attempt and attempt["worker_id"] == w["worker_id"]
+                      and attempt["period_id"] == self.period else set())
+        for cid in cycles:
+            cycle = self.db["cycles"][cid]
+            if cycle["period_id"] != self.period or not cycle["started_at"] <= self.ts <= cycle["deadline"]:
+                continue
+            if valid:
                 cycle.get("unreadable", {}).pop(w["subject"], None)
-        if valid:
-            # Once admitted, the account's last reading is independent of
-            # whether this device could afford a new request or won a lease.
-            active = {j["cycle_id"] for j in self.active_jobs()}
-            attempt = self.db["attempts"].get(data.get("attempt_id"))
-            if attempt and attempt["worker_id"] == w["worker_id"]:
-                active.add(attempt["cycle_id"])
-            for cid in active:
-                cycle = self.db["cycles"][cid]
-                if cycle["period_id"] == self.period:
-                    cycle.get("unreadable", {}).pop(w["subject"], None)
-                    self.record_reading(cycle, row)
+                self.record_reading(cycle, row, join=aid is None and eligible)
+            else:
+                cycle.setdefault("unreadable", {})[w["subject"]] = True
         return 200, dict(snapshot_id=sid, valid_until=row["valid_until"],
                          valid=bool(valid), eligible=eligible, received_at=self.ts)
-
-    def starting_balance(self, worker, job, snapshot):
-        cycle = self.db["cycles"][job["cycle_id"]]
-        cycle["balances"].setdefault(worker["subject"], snapshot["remaining_usd"])
-        self.record_reading(cycle, snapshot)
 
     @staticmethod
     def newer_reading(snapshot, previous):
@@ -166,9 +158,11 @@ class Dispatch:
         return (snapshot["observed_at"], snapshot["received_at"]) >= (
             previous["observed_at"], previous["received_at"])
 
-    def record_reading(self, cycle, snapshot):
+    def record_reading(self, cycle, snapshot, *, join):
         subject = snapshot["subject"]
-        if subject not in cycle["balances"] or not cycle["started_at"] <= self.ts <= cycle["deadline"]:
+        if join:
+            cycle["balances"].setdefault(subject, snapshot["remaining_usd"])
+        if subject not in cycle["balances"]:
             return
         refs = cycle.setdefault("last_readings", {})
         previous = self.db["snapshots"].get(refs.get(subject))
@@ -244,7 +238,7 @@ class Dispatch:
             if funds <= 0:
                 continue
             for j in self.eligible_jobs(w):
-                self.starting_balance(w, j, self.current_snapshot(w))
+                self.record_reading(self.db["cycles"][j["cycle_id"]], self.current_snapshot(w), join=True)
                 jid = j["job_id"]
                 jobs[jid] = j
                 candidates.setdefault(jid, []).append((funds, w.get("last_claim", ""), wid))
