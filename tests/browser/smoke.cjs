@@ -225,6 +225,29 @@ async function smoke() {
     await page.getByRole("heading", {name:"成果", exact:true}).waitFor();
     assert.equal(await button("詳情").count(), 1);
     console.log("PASS covered scope offers existing results without new work");
+
+    await nav("專案");
+    await click("search-api");
+    await dialog.getByText("既有 Bug 修復").click();
+    await dialog.getByLabel("模擬情境").selectOption("broken");
+    await submit("儲存設定");
+    await visible("2 / 9 項");
+    await nav("工作");
+    await click("啟動全部");
+    await click("確認啟動工作");
+    await page.getByRole("heading", {name:"待重開修復"}).waitFor({timeout:55000});
+    await click("啟動全部");
+    await dialog.getByText(/略過待重開修復的模組 sort/).waitFor();
+    await click("查看待重開修復");
+    await dialog.waitFor({state:"hidden"});
+    assert.equal(await button("詳情").count(), 4);
+    await click("重開修復 · sort");
+    await dialog.locator("textarea").fill("確認僅重開失敗的問題");
+    await click("檢視執行預覽");
+    await button("確認重開修復").waitFor();
+    await close();
+    console.log("PASS exhausted modules skip new jobs and retain explicit repair controls");
+
     await nav("系統總覽");
     await click("月報");
     await page.locator(".report-content").getByText("已隱藏", {exact:true}).waitFor();

@@ -198,11 +198,35 @@ class Management:
                 if r["selected"] and r["available"] and r["enabled_steps"]}
 
     def scan_scope(self, action, targets, reused):
-        if action not in ("run", "rerun"):
-            return {}
-        existing = {j["repo_id"] for j in reused}
-        return {rid: self.scan_modules(self.db["repos"][rid])
-                for rid in targets if rid not in existing}
+        scope, blocked = {}, {}
+        if action in ("run", "rerun"):
+            existing = {j["repo_id"] for j in reused}
+            for rid in targets:
+                if rid in existing:
+                    continue
+                plans, skipped = self.scan_options(self.db["repos"][rid])
+                scope[rid] = sorted(p["module"] for p in plans)
+                if skipped:
+                    blocked[rid] = skipped
+        return scope, blocked
+
+    def require_owner(self, actor, data):
+        if data.get("mode") == "scheduled":
+            return
+        wid = data.get("worker_id")
+        require(any(w["subject"] == actor and not w["revoked"] and self.recent(w)
+                    and (not wid or wid == w["worker_id"]) for w in self.db["workers"].values()),
+                "需要本人已註冊的在線裝置，不會借用同事額度")
+
+    def previous_job(self, action, data):
+        if action not in ("rerun", "reopen"):
+            return None
+        jid = identifier(data["job_id"])
+        old = self.db["jobs"].get(jid)
+        if not old and action == "reopen":
+            old = self.db["totals"].get(jid, {}).get("repair_source")
+        require(old, "找不到原工作或修復紀錄", "NOT_FOUND", 404)
+        return old
 
     def preview(self, actor, data):
         action = data["action"]
@@ -223,12 +247,12 @@ class Management:
             if action == "revise":
                 field(data.get("reason"), 1500)
             rid = mr["repo_id"]
-            if mode == "now":
-                require(any(w["subject"] == actor and not w["revoked"] and self.recent(w)
-                            for w in self.db["workers"].values()), "本人裝置未註冊或離線，不會借用同事額度")
+            require(action == "review" or not self.blocked(self.db["repos"][rid], mr),
+                    "修復已耗盡，請至工作頁明確重開")
+            self.require_owner(actor, data)
         repair_id, original_mr = None, None
         if action in ("rerun", "reopen"):
-            old = must(self.db["jobs"], data["job_id"])
+            old = self.previous_job(action, data)
             require(old["state"] in FINAL and (old["kind"] == "scan" or
                     (action == "reopen" and old["kind"] == "revise")), "工作無法重跑")
             rid = old["repo_id"]
@@ -242,8 +266,7 @@ class Management:
                     original_mr = must(self.db["mrs"], old["mr_id"])
                     require(original_mr["state"] == "opened" and
                             original_mr["head_sha"] == old["previous_sha"], "原 MR 已改變")
-                    require(any(w["subject"] == actor and not w["revoked"] and self.recent(w)
-                                for w in self.db["workers"].values()), "請先登記本人的裝置")
+                    self.require_owner(actor, data)
         targets = self.selected_repos(rid)
         require(targets, "請先選取可執行的專案及優化項目")
         scheduled = mode == "scheduled"
@@ -257,7 +280,7 @@ class Management:
             worker["subject"] if data.get("worker_id") else "依各工作機本人當週額度配對")
         reused = self.reusable_scans(action, targets)
         already = {j["repo_id"] for j in reused}
-        scope = self.scan_scope(action, targets, reused)
+        scope, blocked = self.scan_scope(action, targets, reused)
         skipped = [rid for rid, modules in scope.items() if not modules]
         new_repos = [rid for rid in targets if rid not in already and rid not in skipped]
         if not new_repos:
@@ -265,7 +288,8 @@ class Management:
         visible = dict(preview_id=pid, payer=payer, period_id=billing(start)[0],
                        reused=reused, new_repos=new_repos, skipped_repos=skipped, modules=scope,
                        deadline=iso(end), expires_at=iso(expiry), cycle_id=cid, scope=list(targets),
-                       repair_chain_id=repair_id, original_head=original_mr["head_sha"] if original_mr else None)
+                       blocked_modules=blocked, repair_chain_id=repair_id,
+                       original_head=original_mr["head_sha"] if original_mr else None)
         self.db["previews"][pid] = dict(**visible, actor=actor, payload=data, targets=targets,
             version=self.meta["control_version"], generation=self.meta["generation"],
             settings_version=self.settings["version"], start=iso(start))
@@ -278,7 +302,7 @@ class Management:
         body = {k:v for k,v in data.items() if k != "preview_id"}
         require(p["actor"] == actor and p["payload"] == body, "請求與預覽不符")
         action = body["action"]
-        old = self.db["jobs"].get(body.get("job_id"))
+        old = self.previous_job(action, body) if action == "reopen" else None
         expected = "/jobs"
         if action in ("review", "revise"):
             expected = "/merge-requests/" + body["mr_id"] + "/" + action
@@ -295,8 +319,10 @@ class Management:
             require(self.selected_repos(body.get("repo_id")) == p["targets"],
                     "專案清單已改變，請重新預覽")
         require(self.reusable_scans(action, p["targets"]) == reused and
-                self.scan_scope(action, p["targets"], reused) == p.get("modules"),
+                self.scan_scope(action, p["targets"], reused) == (p["modules"], p.get("blocked_modules", {})),
                 "工作已改變，請重新預覽派工範圍")
+        if action in ("review", "revise") or (old and old["mr_id"]):
+            self.require_owner(actor, body)
         if p["new_repos"] and body.get("worker_id"):
             require(not must(self.db["workers"], body["worker_id"])["revoked"],
                     "指定裝置已撤銷，請重新預覽")
@@ -327,7 +353,7 @@ class Management:
             repo = self.db["repos"][rid]
             require(repo["config_version"] == version, "專案版本已改變")
             if rid in p["skipped_repos"]:
-                self.event(rid + " 已有 MR 涵蓋全部範圍，略過", actor=actor)
+                self.event(self.skip_message(rid, p.get("blocked_modules", {}).get(rid)), actor=actor)
                 continue
             kind = "revise" if action == "reopen" and mr else (action if mr else "scan")
             ids.append(self.queue(repo, cycle, actor, kind,

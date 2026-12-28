@@ -54,6 +54,12 @@ def prune(ctx):
                 updated_at=j["updated_at"], changes=[
                     {field: c[field] for field in ("state", "repair_count", "result_cycle_id")}
                     for c in j["changes"] if c.get("result_cycle_id")])
+            # An unresolved problem must still be actionable after job expiry.
+            blocks = ctx.active_blocks(j)
+            if blocks:
+                source = {k: j[k] for k in ("job_id", "kind", "state", "repo_id", "mr_id", "previous_sha")}
+                source["blocked_repairs"] = blocks
+                db["totals"][key]["repair_source"] = source
             db["jobs"][key] = None
     for mr in db["mrs"].values():
         if mr["state"] in ("closed", "merged") and mr["updated_at"] <= day180:

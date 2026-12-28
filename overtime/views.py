@@ -140,7 +140,15 @@ class Views:
         weekly = [dict(omit(report, "starting_usd", "spent_usd", "usage_percent"),
                        generated_at=generated[report["cycle_id"]])
                   for report in reports if report["cycle_id"] in generated]
+        archived_repairs = []
+        for row in self.db["totals"].values():
+            source = row.get("repair_source")
+            if source:
+                blocks = self.active_blocks(source)
+                if blocks:
+                    archived_repairs.append(dict(source, blocked_repairs=blocks))
         return dict(admin=actor, now=self.ts, period_id=self.period, mock=True, stops=stops,
+            archived_repairs=archived_repairs,
             generation=self.meta["generation"], control_version=self.meta["control_version"],
             sync_error=self.meta.get("sync_error"), operations=ops,
             last_scheduled_cycle_id=max((c["cycle_id"] for c in self.db["cycles"].values()

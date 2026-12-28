@@ -61,7 +61,7 @@ export function reasonDialog(title, message, send, timing = false) {
 export async function preview(payload) {
   const data = state.data;
   const {action, mr_id, job_id, worker_id, repo_id} = payload;
-  const job = data.jobs.find(j => j.job_id === job_id);
+  const job = data.jobs.concat(data.archived_repairs || []).find(j => j.job_id === job_id);
   const target = data.mrs.find(m => m.id === mr_id);
   const view = modal(labels[action] + "預覽");
   view.body.append(loading());
@@ -76,10 +76,14 @@ export async function preview(payload) {
     const item = target ? `${repo(target.repo_id)} !${target.iid}` : job ? repo(job.repo_id) :
       worker_id ? worker(worker_id) : repo_id ? repo(repo_id) : "所有已選專案";
     const noWork = onlyExisting && !p.reused.length;
-    const skipped = p.skipped_repos.map(repo).join("、");
+    const blocked = p.blocked_modules || {};
+    const skipped = p.skipped_repos.filter(rid => !blocked[rid]).map(repo).join("、");
+    const showResults = noWork && !Object.keys(blocked).length;
     view.body.replaceChildren(note(onlyExisting ? "這次不另開工作，原有指派與計費規則保持不變。" :
         (data.mock ? "模擬環境不會產生實際扣款。" : "") + "請確認本次授權的範圍和期限。"),
       ...(skipped ? [note(skipped + " 已有 MR 涵蓋全部範圍，這次略過。")] : []),
+      ...Object.entries(blocked).map(([rid, modules]) =>
+        note(repo(rid) + " 略過待重開修復的模組 " + modules.join("、") + "。請至工作頁核對原因。", "warn")),
       ...p.reused.map(j => facts([
         ["沿用既有工作", repo(j.repo_id)],
         ["原工作", btn(j.job_id, async () => {
@@ -102,12 +106,12 @@ export async function preview(payload) {
       ])]), mute(`時間以 ${data.settings.timezone} 顯示。逾期須重新預覽。`));
     const endpoint = mr_id ? `/merge-requests/${path(mr_id)}/${action}` :
       action === "reopen" ? `/repair-chains/${path(p.repair_chain_id)}/reopen` : "/jobs";
-    view.submit(noWork ? "查看成果" : onlyExisting ? "查看既有工作" : "確認" + labels[action], async () => {
+    view.submit(showResults ? "查看成果" : noWork ? "查看待重開修復" : onlyExisting ? "查看既有工作" : "確認" + labels[action], async () => {
       const receipt = await api(endpoint, {...request, preview_id: p.preview_id});
       const kept = receipt.reused_job_ids.length;
       done(view, `新增 ${receipt.job_ids.length - kept} 筆工作` + (kept ? `，沿用 ${kept} 筆` : ""));
       document.querySelectorAll("dialog").forEach(d => d.close());
-      location.hash = noWork ? "mrs" : "jobs";
+      location.hash = showResults ? "mrs" : "jobs";
     }, "primary", "play");
   } catch (err) {
     view.body.replaceChildren();

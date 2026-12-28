@@ -20,9 +20,26 @@ class Workflow:
         return any(m["repo_id"] == repo_id and m["module"] == module
                    and m["state"] not in ("merged", "closed") for m in self.db["mrs"].values())
 
-    def scan_modules(self, repo):
-        return sorted(p["module"] for p in runner.plan(repo["enabled_steps"])
-                      if not self.covered(repo["repo_id"], p["module"]))
+    @staticmethod
+    def issue_key(repo, plan):
+        return digest([repo["repo_id"], repo["target_branch"], plan["module"], plan["kind"]])
+
+    def blocked(self, repo, plan):
+        return self.db["issues"].get(self.issue_key(repo, plan), {}).get("blocked", False)
+
+    def scan_options(self, repo):
+        available, blocked = [], []
+        for plan in runner.plan(repo["enabled_steps"]):
+            if self.blocked(repo, plan):
+                blocked.append(plan["module"])
+            elif not self.covered(repo["repo_id"], plan["module"]):
+                available.append(plan)
+        return available, sorted(blocked)
+
+    def skip_message(self, rid, blocked):
+        if blocked:
+            return rid + " 無新工作，等待管理員重開修復 " + "、".join(blocked)
+        return rid + " 已有 MR 涵蓋全部範圍，略過"
 
     def queue(self, repo, cycle, actor, kind="scan", worker_id=None, mr=None, reason="", chain=None):
         rid = repo["repo_id"]
@@ -36,6 +53,17 @@ class Workflow:
                 return old["job_id"]
             if mr and old.get("mr_id") == mr["id"]:
                 raise Problem("PENDING", "此 MR 已有待辦請求")
+        if mr:
+            require(kind == "review" or not self.blocked(repo, mr), "修復已耗盡，請明確重開")
+            plans = [dict(module=mr["module"], kind=mr["kind"], step=mr["step"])]
+        else:
+            plans, blocked = self.scan_options(repo)
+            if blocked:
+                self.event(self.skip_message(rid, blocked) if not plans else
+                           rid + " 略過待重開修復 " + "、".join(blocked), level="warning")
+        if chain:
+            plans = [p for p in plans if self.issue_key(repo, p) == chain["issue_key"]]
+        require(plans, "該問題已不在目前的可執行範圍")
         # Only a newly admitted job creates a manual cycle. Repeated clicks
         # returning an existing scan must not add an empty reporting period.
         self.db["cycles"][cycle["cycle_id"]] = cycle
@@ -60,21 +88,8 @@ class Workflow:
         if mr:
             j["enabled_steps"] = mr["enabled_steps"][:]
         self.db["jobs"][jid] = j
-        plans = runner.plan(j["enabled_steps"]) if not mr else [
-            dict(module=mr["module"], kind=mr["kind"], step=mr["step"])]
         for plan in plans:
-            module = plan["module"]
-            key = digest([rid, repo["target_branch"], module, plan["kind"]])
-            if chain and chain["issue_key"] != key:
-                continue
-            if not mr and self.covered(rid, module):
-                self.event("已有開啟或待核對的 MR，略過 " + module, j)
-                continue
-            previous = self.db["issues"].get(key)
-            if previous and previous["blocked"] and kind != "review":
-                self.record_block(j, previous, module)
-                self.event("修復已耗盡，等待管理員重開 " + module, j, "warning")
-                continue
+            key = self.issue_key(repo, plan)
             cid = mr["id"] if mr else uid("change")
             c = dict(**plan, change_id=cid, issue_key=key, repair_count=0,
                      state="QUEUED", candidate_sha="", revision_id="", summary="",
@@ -82,17 +97,12 @@ class Workflow:
             if kind == "review":
                 c.update(candidate_sha=mr["head_sha"], revision_id=mr["revision_id"])
             j["changes"].append(c)
-        require(not chain or len(j["changes"]) == 1, "該問題已不在目前的可執行範圍")
         phase = {"review": "REVIEW", "revise": "OPTIMIZE"}.get(kind, "ANALYZE")
-        if j["changes"]:
-            j["module"] = j["changes"][0]["module"]
-            # A revision may resume a submitted candidate. Wait for an eligible
-            # claim before restoring it, especially for a future scheduled cycle.
-            self.set_phase(j, phase)
-            if phase == "OPTIMIZE":
-                j["resume_on_claim"] = True
-        else:
-            self.set_phase(j, phase, "COMPLETED", "所有範圍已處理或等待人工核對")
+        j["module"] = j["changes"][0]["module"]
+        self.set_phase(j, phase)
+        # Wait for an eligible claim before restoring a submitted candidate.
+        if phase == "OPTIMIZE":
+            j["resume_on_claim"] = True
         return jid
 
     def schedule_jobs(self):
@@ -133,11 +143,12 @@ class Workflow:
                 if not self.locked(active) and active["deadline"] <= self.ts:
                     self.continue_scan(active, cycle)
                 continue
-            if self.scan_modules(r):
+            plans, blocked = self.scan_options(r)
+            if plans:
                 self.queue(r, cycle, "scheduler")
             else:
                 cycle["scanned"].append(rid)
-                self.event(rid + " 已有 MR 涵蓋全部範圍，略過")
+                self.event(self.skip_message(rid, blocked))
 
     def continue_scan(self, job, cycle):
         job.update(cycle_id=cycle["cycle_id"], deadline=cycle["deadline"], requested_worker=None)

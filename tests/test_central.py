@@ -848,6 +848,105 @@ class CentralTests(unittest.TestCase):
         self.api("/jobs", dict(single, preview_id=second["preview_id"]))
         self.assertEqual([j["repo_id"] for j in self.state()["jobs"]], ["search-api"])
 
+    def test_personal_mr_submission_rechecks_current_device_without_billing_other_workers(self):
+        w = self.worker()
+        self.select()
+        self.drain(w, self.start())
+        mr = self.state()["mrs"][0]
+        other = self.worker("other")
+        base = dict(mr_id=mr["id"], expected_head_sha=mr["head_sha"], reason="核對當前版本")
+        with self.assertRaises(Problem):
+            self.api("/action-previews", dict(base, action="review", worker_id=other.state["worker_id"]))
+        requests = []
+        for action in ("review", "revise"):
+            data = dict(base, action=action)
+            p = self.api("/action-previews", data)
+            requests.append(("/merge-requests/"+mr["id"]+"/"+action, dict(data, preview_id=p["preview_id"])))
+        w.revoke()
+        for route, payload in requests:
+            with self.assertRaises(Problem) as result:
+                self.api(route, payload)
+            self.assertEqual(result.exception.status, 409)
+        self.assertEqual(len(self.state()["jobs"]), 1)
+        w = self.worker()
+        self.assertEqual(w.step(), "IDLE")
+        receipt = self.api(*requests[0])
+        w.revoke()
+        self.assertEqual(self.api(*requests[0]), receipt)
+        self.assertEqual(other.step(), "IDLE")
+        self.drain(self.worker(), receipt["job_ids"][0])
+        self.start(**base, action="revise", mode="scheduled")
+
+    def test_blocked_scan_skips_empty_manual_and_scheduled_jobs(self):
+        self.select(scenario="broken")
+        w = self.worker()
+        jid = self.start()
+        self.assertEqual(self.drain(w, jid)["job"]["state"], "FAILED")
+        data = dict(action="run")
+        p = self.api("/action-previews", data)
+        self.assertEqual(p["new_repos"], [])
+        self.assertEqual(p["blocked_modules"], {"search-api":["sort"]})
+        self.assertEqual(self.api("/jobs", dict(data, preview_id=p["preview_id"]))["job_ids"], [])
+        self.now += timedelta(minutes=2)
+        self.app.tick()
+        week = self.app.request("GET", "/reports", session=self.session, query={"group":"week"})[1]["reports"][0]
+        self.assertEqual((week["job_count"], week["completed"], week["failed"]), (1, 0, 1))
+        self.select(scenario="normal", enabled_steps=["BUG_FIX", "MEMORY"])
+        p = self.api("/action-previews", data)
+        self.assertEqual(p["blocked_modules"], {"search-api":["sort"]})
+        self.assertNotIn("sort", p["modules"]["search-api"])
+        self.assertEqual(self.drain(w, self.start())["job"]["state"], "COMPLETED")
+        self.assertEqual(len(self.state()["mrs"]), 1)
+        self.now += timedelta(days=185)
+        self.app.tick()
+        self.sign_in()
+        self.assertFalse(self.state()["jobs"])
+        archived = self.state()["archived_repairs"]
+        self.assertEqual([row["job_id"] for row in archived], [jid])
+        self.assertFalse(set(archived[0]) & {"actor", "worker_id", "amount_usd", "instruction", "templates"})
+        data = dict(action="reopen", job_id=jid, reason="人工核對完成")
+        p = self.api("/action-previews", data)
+        path = "/repair-chains/"+p["repair_chain_id"]+"/reopen"
+        receipt = self.api(path, dict(data, preview_id=p["preview_id"]))
+        self.assertEqual(self.drain(w, receipt["job_ids"][0])["job"]["state"], "COMPLETED")
+        self.assertFalse(self.state()["archived_repairs"])
+        self.assertEqual(len(self.state()["mrs"]), 2)
+
+    def test_archived_failed_revision_needs_explicit_reopen_and_live_owner(self):
+        self.select()
+        w = self.worker()
+        self.drain(w, self.start())
+        mr = self.state()["mrs"][0]
+        self.select(scenario="broken")
+        revise = dict(action="revise", mr_id=mr["id"], expected_head_sha=mr["head_sha"], reason="檢查")
+        stale = self.api("/action-previews", revise)
+        jid = self.start(**revise)
+        self.assertEqual(self.drain(w, jid)["job"]["state"], "FAILED")
+        with self.assertRaises(Problem):
+            self.api("/merge-requests/"+mr["id"]+"/revise", dict(revise, preview_id=stale["preview_id"]))
+        with self.assertRaisesRegex(Problem, "重開"):
+            self.api("/action-previews", revise)
+        self.now += timedelta(days=185)
+        self.app.tick()
+        self.sign_in()
+        self.select(scenario="normal")
+        self.assertEqual(w.step(), "IDLE")
+        data = dict(action="reopen", job_id=jid, reason="重新量測")
+        p = self.api("/action-previews", data)
+        path = "/repair-chains/"+p["repair_chain_id"]+"/reopen"
+        self.now += timedelta(seconds=96)
+        with self.assertRaises(Problem) as error:
+            self.api(path, dict(data, preview_id=p["preview_id"]))
+        self.assertEqual(error.exception.status, 409)
+        self.assertEqual(w.step(), "IDLE")
+        receipt = self.api(path, dict(data, preview_id=p["preview_id"]))
+        self.assertEqual(self.api(path, dict(data, preview_id=p["preview_id"])), receipt)
+        self.assertEqual(self.worker("other").step(), "IDLE")
+        self.assertEqual(self.drain(w, receipt["job_ids"][0])["job"]["state"], "COMPLETED")
+        self.assertEqual([m["iid"] for m in self.state()["mrs"]], [mr["iid"]])
+        self.assertNotEqual(self.state()["mrs"][0]["head_sha"], mr["head_sha"])
+        self.assertFalse(self.state()["archived_repairs"])
+
     def test_unsafe_candidate_cannot_reach_gitlab(self):
         w = self.worker()
         self.select(scenario="unsafe")

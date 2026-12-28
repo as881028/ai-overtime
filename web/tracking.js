@@ -126,8 +126,15 @@ export function jobRow(j) {
 export const jobColumns = ["專案", "狀態", "階段", "工作機", "最後更新", "紀錄"];
 export function jobs() {
   const data = state.data;
+  const blocked = data.jobs.filter(j => !current(j) && j.blocked_repairs?.length);
+  const archived = data.archived_repairs || [];
   return [
     heading("工作", `共 ${data.jobs.length} 筆 · 查看任務階段、交接紀錄和驗證證據`, btn("啟動全部", () => preview({action: "run"}), "primary", "play")),
+    ...(blocked.length || archived.length ? [card(h2("待重開修復"),
+      [...blocked, ...archived].map(j => box("entry",
+        stack(repo(j.repo_id), archived.includes(j) ? "原工作明細已到期" :
+          btn("原工作紀錄", () => jobDetail(j.job_id), "link")),
+        j.blocked_repairs.map(b => b.module + " · " + b.reason).join("、"), jobActions(j))))] : []),
     card(list("jobs", data.jobs, [...jobColumns.slice(0, 4), "基準", "修復", ...jobColumns.slice(4)], j => {
       const cells = jobRow(j);
       cells.splice(4, 0, sha(j.base_sha), `${j.repair_count || 0} / 3`);
