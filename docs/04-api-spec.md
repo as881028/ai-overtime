@@ -6,7 +6,9 @@
 
 本章定義平台自有的 HTTPS API，建議前綴為 `/api/v1`。路徑供公司內部實作採用。DPS、額度指令和公司 Gateway 均在此契約之外，不假設存在中央查詢個人額度的 API。
 
-管理員使用後台授權，裝置使用註冊後的可撤銷身分。服務端從身分決定部門、允許的專案及可操作的 Worker。禁止僅憑請求中的 user_id 或 worker_id 代替授權。所有會建立工作或改變狀態的請求攜帶 `Idempotency-Key`。同一身分、操作與鍵重送相同內容，回傳原收據。內容不同回 409。
+管理員使用後台授權，裝置使用註冊後的可撤銷身分。服務端從身分決定部門、允許的專案及可操作的 Worker。禁止僅憑請求中的 user_id 或 worker_id 代替授權。所有會建立工作或改變狀態的請求攜帶 `Idempotency-Key`。同一身分、操作與鍵重送相同內容，回傳原收據。內容不同回 409。先檢查目前身分與權限，再讀收據。收據只證明曾受理，不得重發註冊碼、憑證、付費許可或失效的租約。註冊回應遺失且無法證明裝置持有授權時，撤銷原綁定再重新註冊。Webhook 依 GitLab 事件識別碼去重。
+
+Worker 領工後的操作帶入 `attempt_id`、`generation`、`epoch`、`run_id`。中央依[目前執行權](03-database.md)檢查並從資料庫解析工作與計費主體。續租和回報都不能指定下一個階段、增減修復次數或自行宣告允許發佈。
 
 ## Worker 介面
 
@@ -17,8 +19,12 @@
 | POST /quota-snapshots | 本機查詢結果、時間、週期及狀態。失敗時餘額為 null | 200，snapshot_id、接收時間、有效期限與可否配對。不上傳 CLI 原始輸出 |
 | POST /leases/claim | Worker 狀態、有效快照 ID，長輪詢 | 200，唯一執行權與規格。無工作回 204 |
 | POST /leases/{attempt_id}/renew | epoch、進度、快照 ID、階段 | 200，新期限或停止指示。失敗不得自行延長 |
-| POST /attempts/{attempt_id}/checkpoints | epoch、基準版本、階段、檔案清單與摘要 | 201，完整性檢查成功才回 checkpoint_id |
-| POST /attempts/{attempt_id}/result | epoch、結果類型、證據參照、必要時附檢查點與成果摘要 | 202，已收件，等待後續檢查。不能直接視為驗收通過 |
+| POST /attempts/{attempt_id}/calls | 代理提供 call_id、snapshot_id、模型及本次用量上界所需參數，不含 Prompt 和公司 Token | 201，首次核可並記入在途，含 send_before。重送只回 200 狀態，不再授權 |
+| POST /calls/{call_id}/outcome | 原執行綁定、已結束或未送出證據、Gateway 收據參照與費用狀態 | 202，等待對帳。即使工作已結束也只能更新該操作，不可推進任務 |
+| GET /calls/{call_id} | 僅原授權範圍內查詢付費狀態 | 200，狀態和是否需要核對，不提供再次送出能力 |
+| POST /attempts/{attempt_id}/release | 停止原因、最後完整 checkpoint_id、代理停止結果和未決操作 | 202，進入停止核對。中央確認安全後才可轉派 |
+| POST /attempts/{attempt_id}/checkpoints | sequence、基準版本、階段、檔案清單與摘要 | 201，完整性檢查成功才回 checkpoint_id |
+| POST /attempts/{attempt_id}/result | 結果類型、證據參照、必要時附檢查點與成果摘要。驗證綁定 revision_id 與全新 session_id | 202，已收件，等待後續檢查。不能直接視為驗收通過 |
 | POST /workers/self/pause、POST /workers/self/resume、POST /workers/self/revoke | 僅自己的裝置。停用時關閉模型請求，撤銷後需重新註冊 | 200，生效狀態及原因 |
 
 ### 合成範例
@@ -44,11 +50,19 @@
   "job_id": "job-52",
   "attempt_id": "attempt-02",
   "repo_id": "repo-12",
+  "generation": "restore-01",
   "epoch": 7,
+  "run_id": "run-verify-9",
+  "snapshot_id": "snapshot-18",
   "phase": "VERIFY",
   "change_id": "change-3",
   "base_sha": "0123456789abcdef0123456789abcdef01234567",
   "checkpoint_id": "cp-19",
+  "revision_id": "rev-3",
+  "candidate_sha": "9876543210abcdef9876543210abcdef98765432",
+  "candidate_digest": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "profile_digest": "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+  "rules_version": 5,
   "template_versions": {"VERIFY": 2},
   "policy_version": 4,
   "repair_count": 1,
@@ -58,6 +72,8 @@
 }
 ```
 
+受控產物的上傳和下載由中央依階段限制。修改者只能新增本次暫存檔。驗證者只取得候選、基準及驗收所需資料，無法讀取交接結論。複審者只有指定 MR 版本的讀取權。每個檔案均需檢查所屬工作、大小和摘要，驗證完成才能登記引用。
+
 ## 管理與成果介面
 
 | 操作 | 契約 |
@@ -65,6 +81,7 @@
 | GET /workers、POST /registration-codes | 查詢註冊、在線、額度及錯誤狀態。產生有期限的一次性碼，僅簽發時顯示原值 |
 | POST /repos/sync、GET /repos、PATCH /repos/{id} | 同步可見清單、分頁搜尋、儲存勾選和模板。更新需核對設定版本 |
 | POST /jobs、GET /jobs/{id}、GET /jobs/{id}/events | 全部、指定 Repo、指定 Worker、重跑。查狀態與去識別化事件，可依事件 ID 接續讀取 |
+| GET /operations、POST /operations/{id}/reconcile | 管理員列出未決操作，要求依可信來源重新對帳。無證據時仍為未知，不能按鈕強制成功 |
 | POST /controls、GET /controls/{id} | 針對全域、Repo、Worker 或工作執行暫停、急停、取消與恢復。分別回報已要求、已生效與未確認 |
 | GET /prompts、POST /prompts/{id}/versions、PATCH /prompts/{id} | 查閱、建立版本、啟停及切換生效版本 |
 | GET /merge-requests、GET /merge-requests/{id} | 統一查詢 GitLab 狀態、差異摘要、證據與網址 |
