@@ -129,7 +129,7 @@ export function control(scope, target_id, action = "stop", stop) {
   const data = state.data;
   const title = {stop: scope === "global" ? "全域急停" : "停止" + scopeName[scope], pause: "暫停新派工", cancel: "取消工作", resume: "解除限制"}[action];
   const view = modal(title);
-  const reason = el("textarea", {rows: 3, maxlength: 500, required: true, placeholder: "填寫此次操作的原因"});
+  const reason = el("textarea", {rows: 3, maxlength: 500, required: true, placeholder: "理由會列入稽核紀錄，請勿填寫憑證或個資。"});
   const message = {stop: "中止此範圍內的工作與發佈，等待工作機回報。",
     pause: "保留目前工作，暫停派發新工作。", cancel: "取消後無法復原，已送出的費用仍會對帳。",
     resume: "只解除本次指定的限制。其他停止事件和本機暫停仍會生效。"}[action];

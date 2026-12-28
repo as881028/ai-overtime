@@ -185,7 +185,12 @@ export async function mrDetail(id) {
       h2("本版實測與驗收"),
       rating === "expired" ? mute("找不到與目前版本相符的有效證據。") : evidence(m),
       more("查看差異", pre(m.patch || "此版本沒有可檢視的差異。")),
-      more(`歷次修改（${history.length}）`, history.map(h => box("entry", pre(h)))),
+      more(`歷次修改（${history.length}）`, history.map((h, i) =>
+        more(`第 ${i + 1} 版 · ${h.head_sha.slice(0, 9)} · ${date(h.created_at, "full")}`,
+          facts([["來源版本", mono(h.head_sha)], ["版本編號", mono(h.revision_id)],
+            ["驗證批次", mono(h.validation_id)], ["輪次", mono(h.cycle_id)]]),
+          h.ci ? [evidence(h), btn("檢視原工作", () => jobDetail(h.job_id), "small")] :
+            [mute(h.summary), note("本版明細已到期或缺少對應的驗證紀錄。", "warn")]))),
       h2("AI 複審紀錄"),
       ...(m.reviews?.length ? m.reviews.map(r => box("review",
         box("split", badge(rating !== "expired" && r.head_sha === m.head_sha ? "目前版本" : "已過期", rating !== "expired" && r.head_sha === m.head_sha ? "ok" : "warn"),

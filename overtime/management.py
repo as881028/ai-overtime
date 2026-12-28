@@ -1,5 +1,6 @@
 """Administrative commands. Scope and payer are resolved here, never by the browser."""
 from datetime import timedelta
+import re
 import secrets
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -125,7 +126,12 @@ class Management:
 
     def control(self, data, actor):
         action, scope, target = data["action"], data["scope"], data["target_id"]
-        reason = field(data.get("reason") or "管理員操作", 500)
+        reason = " ".join(field(data.get("reason") or "管理員操作", 500).split())
+        # Mask likely credentials or contact details without delaying a stop.
+        if re.search(r"(?i)bearer\s+|access[_ -]?token|private key|(?:password|密碼|token|api[_ -]?key)\s*[:=]"
+                     r"|[\w.+-]+@[\w.-]+|[a-z0-9_-]{32,}", reason):
+            reason = "操作理由含疑似機敏資料，已遮蔽"
+        sid = None
         require(scope in ("global", "worker", "repo", "job") and
                 action in ("stop", "cancel", "resume", "pause"), "未知控制操作")
         if scope == "global":
@@ -188,9 +194,10 @@ class Management:
                     self.db["workers"][wid].update(ready=False, snapshot_id=None)
             stop["affected"] = sorted(affected)
         self.meta["control_version"] += 1
-        self.event(f"{scope} {target} · {action}", actor=actor)
-        return 200, dict(control_version=self.meta["control_version"],
-                         stop_id=sid if action != "cancel" else None)
+        self.event(f"{scope} {target} · {action}", actor=actor, scope=scope, target_id=target,
+                   action=action, stop_id=sid, reason=reason, generation=self.meta["generation"],
+                   control_version=self.meta["control_version"])
+        return 200, dict(control_version=self.meta["control_version"], stop_id=sid)
 
     def reusable_scans(self, action, targets):
         if action not in ("run", "rerun"):

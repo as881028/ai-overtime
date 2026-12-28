@@ -145,10 +145,12 @@ export function settings() {
     card(cardTop("未決操作"), list("operations", data.operations || [], ["建單時間", "操作", "工作", "狀態", "處理"], o => [
       date(o.created_at), stack(o.action, mono(o.id)), o.job_id, badge(o.state, "warn"), btn("重新對帳", () => reconcile(o), "small"),
     ], {search: o => [o.id, o.job_id, o.action, o.state].join(" "), placeholder: "搜尋操作或工作", blank: empty("目前沒有未決操作")})),
-    card(cardTop("稽核紀錄"), list("audit", events, ["時間", "類別", "工作", "紀錄"], e => [
-      date(e.created_at, "full"), badge(e.level || e.action), e.job_id || "—", e.message || e.reason,
+    card(cardTop("稽核紀錄"), list("audit", events, ["時間", "類別", "操作者", "工作／停止事件", "紀錄"], e => [
+      date(e.created_at, "full"), badge(e.level || e.action), e.actor || "—",
+      mono(e.stop_id || e.job_id || (e.scope === "job" && e.target_id)),
+      e.reason ? stack(e.message + " · v" + e.control_version, e.reason) : e.message,
     ], {
-      search: e => [e.id, e.message, e.job_id, e.reason].join(" "), placeholder: "搜尋紀錄",
+      search: e => [e.id, e.message, e.job_id, e.stop_id, e.actor, e.reason].join(" "), placeholder: "搜尋紀錄",
       filters: [["所有類別", levels, e => e.level || e.action]],
     })),
   ];

@@ -76,7 +76,7 @@ class Service(Context, Management, Workflow, Dispatch, Views):
             return dict(job=self.job_view(j), events=events,
                         attempts=sorted(attempts, key=lambda a:a["started_at"]), changes=j["changes"])
         if len(parts) == 2 and parts[0] == "merge-requests":
-            return must(self.db["mrs"], parts[1])
+            return self.mr_detail(must(self.db["mrs"], parts[1]))
         if len(parts) == 2 and parts[0] == "controls":
             return self.stop_view(must(self.db["stops"], parts[1]))
         raise Problem("NOT_FOUND", "找不到資源", 404)
@@ -84,6 +84,7 @@ class Service(Context, Management, Workflow, Dispatch, Views):
     def admin_route(self, method, path, query, data, actor, catalog):
         if method == "GET":
             return 200, self.admin_get(path, query, actor)
+        self.admin_actor = actor
         parts = path.strip("/").split("/")
         if method == "PATCH":
             if path == "/settings":

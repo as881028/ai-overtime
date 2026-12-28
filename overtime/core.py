@@ -133,16 +133,18 @@ def must(table, key):
 class Context:
     def __init__(self, tx, now, lab):
         self.db, self.now, self.lab = tx, now, lab
+        self.admin_actor = None
         self.ts = iso(now)
         self.period, self.reset = billing(now)
         self.meta = tx["config"]["meta"]
         self.settings = tx["config"]["settings"]
 
-    def event(self, message, job=None, level="info", actor=None):
+    def event(self, message, job=None, level="info", actor=None, **details):
         self.meta["event_no"] += 1
         key = str(self.meta["event_no"]).zfill(12)
         self.db["events"][key] = dict(id=key, created_at=self.ts, message=message, level=level,
-                                      actor=actor, job_id=job["job_id"] if job else None)
+                                      actor=actor or self.admin_actor, job_id=job["job_id"] if job else None,
+                                      **details)
 
     def stopped(self, job=None, worker=None, new=False):
         targets = {"global": "*"}

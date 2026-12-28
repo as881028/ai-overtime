@@ -17,9 +17,14 @@ def amount(values):
 
 class Views:
     def events(self, job_id=None, after=""):
-        rows = [e for e in self.db["events"].values() if e["id"] > after
+        cutoff = iso(self.now - timedelta(days=30))
+        rows = [e for e in self.db["events"].values() if e["created_at"] > cutoff and e["id"] > after
                 and (not job_id or e["job_id"] == job_id)]
-        return sorted(rows, key=lambda x:x["id"], reverse=True)[:500]
+        rows.sort(key=lambda x:x["id"], reverse=True)
+        # Heavy session traffic cannot evict the administrative audit trail.
+        if not job_id:
+            return rows[:500] + [e for e in rows[500:] if e.get("actor")]
+        return rows[:500]
 
     def job_view(self, j):
         result = omit(j, "changes", "templates", "instruction", "payer", "cycles", "requested_worker")
@@ -27,6 +32,25 @@ class Views:
         if time_of(j["created_at"]) <= self.now-timedelta(days=180):
             result["amount_usd"] = None
         return result
+
+    def mr_detail(self, mr):
+        # Keep one copy of each revision's evidence on the original job. An
+        # expired or unmatched revision never inherits the latest MR result.
+        cutoff = iso(self.now - timedelta(days=180))
+        evidence = {}
+        for j in self.db["jobs"].values():
+            if j["repo_id"] != mr["repo_id"] or (j["state"] in FINAL and j["updated_at"] <= cutoff):
+                continue
+            for c in j["changes"]:
+                if c["change_id"] != mr["id"] or c["state"] != "PUBLISHED":
+                    continue
+                key = (c["candidate_sha"], c["revision_id"], c["validation_id"])
+                ci = c.get("ci", {}).get("validation", {})
+                if key == (ci.get("candidate_sha"), ci.get("revision_id"), ci.get("validation_id")):
+                    evidence[key] = dict(job_id=j["job_id"], ci=ci, validation=c["validation"],
+                                         benchmark=c["benchmark"])
+        return dict(mr, history=[dict(h, **evidence.get(
+            (h["head_sha"], h["revision_id"], h["validation_id"]), {})) for h in mr.get("history", [])])
 
     def workers(self):
         result = []

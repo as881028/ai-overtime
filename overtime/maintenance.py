@@ -51,7 +51,9 @@ def prune(ctx):
         if end <= day7:
             for c in j["changes"]:
                 c.pop("patch",None)
-                c.pop("ci",None)
+                if c.get("ci"):
+                    c["ci"] = {k:c["ci"][k] for k in ("verdict", "validation", "benchmark")
+                               if k in c["ci"]}
             j.pop("instruction",None)
             j.pop("templates",None)
         if end <= day180:

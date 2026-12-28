@@ -1316,6 +1316,90 @@ class CentralTests(unittest.TestCase):
         with self.assertRaises(Problem):
             self.api("/controls", dict(scope="job", action="stop", target_id=jid))
 
+    def test_control_audit_keeps_both_reasons_until_retention_boundary(self):
+        stop = self.api("/controls", dict(scope="global", target_id="*", action="stop",
+                                          reason="等待核對執行佇列"))
+        command = dict(scope="global", target_id="*", action="resume", reason="已完成核對",
+                       generation=self.state()["generation"], expected_stop_id=stop["stop_id"],
+                       expected_control_version=stop["control_version"])
+        receipt = key()
+        self.api("/controls", command, idem=receipt)
+        self.api("/controls", command, idem=receipt)
+        self.now += timedelta(days=2)
+        self.app = App(self.home/"hub", self.password, clock=lambda:self.now)
+        self.app.tick()
+        self.sign_in()
+        self.assertFalse(self.state()["stops"])
+        rows = [e for e in self.state()["events"] if e.get("stop_id") == stop["stop_id"]]
+        self.assertEqual([(e["action"], e["reason"], e["actor"]) for e in rows],
+                         [("resume", "已完成核對", "admin"), ("stop", "等待核對執行佇列", "admin")])
+        self.assertEqual(rows[0]["control_version"], rows[1]["control_version"]+1)
+        with self.app.store.transaction() as tx:
+            ctx = Service(tx, self.now, self.app.lab)
+            for _ in range(501):
+                ctx.event("一般進度")
+        self.assertEqual(len([e for e in self.state()["events"] if e.get("stop_id") == stop["stop_id"]]), 2)
+        self.now += timedelta(days=28)
+        self.sign_in()
+        self.assertFalse(any(e.get("stop_id") == stop["stop_id"] for e in self.state()["events"]))
+        self.app.tick()
+        with self.app.store.transaction() as tx:
+            self.assertFalse(any(e.get("stop_id") == stop["stop_id"] for e in tx["events"].values()))
+
+    def test_private_control_text_is_masked_without_preventing_emergency_stop(self):
+        marker = key()
+        stop = self.api("/controls", dict(scope="global", action="stop", target_id="*",
+                                          reason="Bearer "+marker))
+        state = self.state()
+        self.assertEqual([s["stop_id"] for s in state["stops"]], [stop["stop_id"]])
+        self.assertNotIn(marker, str(state))
+        self.api("/controls", dict(scope="global", action="resume", target_id="*",
+                 reason="核對人員 someone@example.com", generation=state["generation"],
+                 expected_stop_id=stop["stop_id"], expected_control_version=stop["control_version"]))
+        self.assertNotIn("someone@example.com", str(self.state()))
+
+    def test_mr_history_preserves_versioned_ci_but_purges_patches_and_expired_details(self):
+        self.select()
+        w = self.worker()
+        first = self.start()
+        self.drain(w, first)
+        mr = self.state()["mrs"][0]
+        self.now += timedelta(days=8)
+        self.app.tick()
+        self.sign_in()
+        old = self.api("/jobs/"+first)["changes"][0]
+        self.assertNotIn("patch", old)
+        self.assertIn("ci", old)
+        self.assertNotIn("patch", old["ci"])
+        self.assertNotIn("handoff", old["ci"])
+        self.assertEqual(old["ci"]["validation"]["candidate_sha"], mr["head_sha"])
+        self.assertEqual(w.step(), "IDLE")
+        second = self.start(action="revise", mr_id=mr["id"], expected_head_sha=mr["head_sha"],
+                            reason="核對歷史版本")
+        self.drain(w, second)
+        self.now += timedelta(days=8)
+        self.app.tick()
+        self.sign_in()
+        route = "/merge-requests/"+mr["id"]
+        data = self.api(route)
+        self.assertEqual([h["job_id"] for h in data["history"]], [first, second])
+        self.assertNotEqual(data["head_sha"], mr["head_sha"])
+        for h in data["history"]:
+            self.assertNotIn("patch", h)
+            self.assertEqual(h["ci"]["candidate_sha"], h["head_sha"])
+            self.assertEqual(h["ci"]["validation_id"], h["validation_id"])
+            self.assertEqual(h["validation"]["candidate_sha"], h["head_sha"])
+            self.assertTrue(h["ci"]["jobs"])
+        self.now += timedelta(days=165)
+        self.sign_in()
+        self.assertNotIn("ci", self.api(route)["history"][0])
+        self.app.tick()
+        older, newer = self.api(route)["history"]
+        self.assertNotIn("ci", older)
+        self.assertNotIn("validation", older)
+        self.assertNotIn("benchmark", older)
+        self.assertEqual(newer["ci"]["candidate_sha"], data["head_sha"])
+
     def test_unsafe_candidate_cannot_reach_gitlab(self):
         w = self.worker()
         self.select(scenario="unsafe")

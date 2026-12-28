@@ -167,6 +167,16 @@ async function smoke() {
     await click("解除限制");
     await dialog.locator("textarea").fill("恢復測試");
     await submit("確認解除限制");
+    await nav("設定");
+    const audit = page.getByPlaceholder("搜尋紀錄");
+    await audit.fill("恢復測試");
+    await visible("恢復測試");
+    const stopId = await page.getByText(/^stop-/).first().textContent();
+    await audit.fill(stopId);
+    await visible("測試暫停");
+    await visible("恢復測試");
+    await audit.fill("");
+    await nav("系統總覽");
     await click("啟動全部");
     await visible("新增派工範圍");
     await button("確認啟動工作").click();
@@ -211,7 +221,15 @@ async function smoke() {
     await button("詳情").click();
     const updatedLink = await dialog.getByRole("link", {name:/前往 GitLab/}).getAttribute("href");
     assert.equal(updatedLink, originalLink);
-    await visible("歷次修改（2）");
+    await dialog.getByText("歷次修改（2）", {exact:true}).click();
+    for (const version of [1, 2]) {
+      const header = dialog.getByText(new RegExp("^第 " + version + " 版 ·"));
+      await header.click();
+      const revision = header.locator("..");
+      await revision.getByText("獨立 CI", {exact:true}).waitFor();
+      await revision.getByRole("button", {name:"檢視原工作"}).waitFor();
+      await header.click();
+    }
     await close();
     await nav("工作");
     await button("詳情").last().click();
