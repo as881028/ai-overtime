@@ -283,6 +283,11 @@ async function smoke() {
     await page.locator(".report-content").getByText("已隱藏", {exact:true}).waitFor();
     await click("週報");
     await page.getByPlaceholder("搜尋期間或輪次").waitFor();
+    await page.locator(".report-content").getByRole("button", {name:"詳情"}).first().click();
+    for (const label of ["無改善項目", "無法判定項目", "跨機交接次數", "最後觀測餘額", "新建 MR 合併率"]) {
+      await dialog.getByText(label, {exact:true}).waitFor();
+    }
+    await close();
     await page.setViewportSize({width:390, height:844});
     assert.ok((await button("search-api").first().boundingBox()).height < 32);
     for (const name of ["工作機", "專案", "工作", "成果", "模板", "設定", "系統總覽"]) {

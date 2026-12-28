@@ -105,6 +105,18 @@ class Workflow:
             j["resume_on_claim"] = True
         return jid
 
+    def update_schedule_window(self, cycle):
+        if cycle["mode"] != "scheduled" or cycle.get("triggered"):
+            return
+        # Reservations can create the cycle before Friday. Its window governs
+        # new work only. A job's own authorized deadline can never grow.
+        end = iso(deadline(time_of(cycle["started_at"]), self.settings))
+        if cycle["deadline"] != end:
+            cycle["deadline"] = end
+            for job in self.active_jobs():
+                if job["cycle_id"] == cycle["cycle_id"]:
+                    job["deadline"] = min(end, job["deadline"])
+
     def schedule_jobs(self):
         current, start = schedule(self.now, self.settings)
         if not self.settings["enabled"] or self.stopped(new=True):
@@ -115,6 +127,7 @@ class Workflow:
         if not cycle:
             cycle = self.new_cycle(current, start, "scheduled", "scheduler")
             self.db["cycles"][current] = cycle
+        self.update_schedule_window(cycle)
         if self.ts >= cycle["deadline"]:
             return
         if cycle.get("triggered"):
@@ -195,9 +208,9 @@ class Workflow:
         else:
             self.operation(j, "FREEZE")
 
-    def next_change(self, j, state, reason):
+    def next_change(self, j, state, reason, verdict=None):
         c = self.current_change(j)
-        c.update(state=state, summary=reason, result_cycle_id=j["cycle_id"])
+        c.update(state=state, summary=reason, result_cycle_id=j["cycle_id"], result_verdict=verdict)
         issue = self.db["issues"].get(c["issue_key"])
         if issue and state == "PUBLISHED":
             issue["resolved"] = True
@@ -284,7 +297,7 @@ class Workflow:
             elif verdict == "fail":
                 self.failure(j, summary)
             else:
-                self.next_change(j, "SKIPPED", summary)
+                self.next_change(j, "SKIPPED", summary, verdict)
         elif verdict == "pass":
             self.db["issues"][c["issue_key"]]["submitted"] = True
             c.update(patch=result["patch"], benchmark=result["benchmark"], summary=summary,
@@ -294,7 +307,7 @@ class Workflow:
         elif phase == "REPAIR":
             self.failure(j, summary)
         else:
-            self.next_change(j, "SKIPPED" if verdict != "fail" else "FAILED", summary)
+            self.next_change(j, "SKIPPED" if verdict != "fail" else "FAILED", summary, verdict)
 
     def operation(self, j, action):
         c = self.current_change(j)

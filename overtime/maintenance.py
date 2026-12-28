@@ -28,6 +28,8 @@ def prune(ctx):
     for cycle in db["cycles"].values():
         if cycle["started_at"] <= day180:
             cycle["balances"] = {}
+            cycle.pop("last_readings", None)
+            cycle.pop("unreadable", None)
     for oid, op in db["operations"].items():
         if op["state"] in ("blocked","unknown","running","pending"):
             unresolved.add(op["job_id"])
@@ -59,8 +61,8 @@ def prune(ctx):
         if end <= day180:
             # Keep only a non-personal contribution to trend counts.
             db["totals"][key] = dict(cycles=j["cycles"], cycle_id=j["cycle_id"], state=j["state"],
-                updated_at=j["updated_at"], changes=[
-                    {field: c[field] for field in ("state", "repair_count", "result_cycle_id")}
+                updated_at=j["updated_at"], handoffs=j.get("handoffs", {}), kind=j["kind"], changes=[
+                    {field: c.get(field) for field in ("state", "repair_count", "result_cycle_id", "result_verdict")}
                     for c in j["changes"] if c.get("result_cycle_id")])
             # An unresolved problem must still be actionable after job expiry.
             blocks = ctx.active_blocks(j)

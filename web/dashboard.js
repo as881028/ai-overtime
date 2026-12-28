@@ -81,14 +81,21 @@ function reportView(r) {
     ["產生時間", date(r.generated_at, "full")], ["更新時間", date(r.updated_at, "full")],
     ["資料完整度", r.complete == null ? "未提供" : r.complete ? "完整" : "不完整"],
     ["總工作", r.job_count], ["已完成／失敗", `${r.completed} / ${r.failed}`], ["等待中", r.waiting],
-    ["轉下輪接續", r.carried_forward], ["首次驗證通過", r.first_pass],
+    ["取消工作", r.cancelled], ["轉下輪接續", r.carried_forward], ["跨機交接次數", r.handoffs],
+    ["無改善項目", r.no_gain], ["無法判定項目", r.inconclusive], ["失敗項目", r.failed_changes],
+    ["首次驗證通過", r.first_pass],
     ["修復後通過", r.repaired], ["已用盡修復", r.exhausted], ["既有 Bug 修復", r.bugs],
     ["開啟／已關閉", `${r.opened} / ${r.closed}`], ["更新既有 MR", r.updated_mrs],
-    ["MR／已合併", `${r.mr_count} / ${r.merged}`], ["未決用量", r.unknown_count],
+    ["MR／已合併", `${r.mr_count} / ${r.merged}`], ["新建 MR 合併率", pct(r.merge_percent)],
+    ["已完成複審", r.reviews], ["退回修改工作", r.revisions], ["未決用量", r.unknown_count],
+    ["額度讀取失敗人數", r.unreadable_accounts],
     ["起始額度", r.starting_usd == null ? display : money(r.starting_usd)],
     ["已結算用量", r.spent_usd == null ? display : money(r.spent_usd)],
     ["使用率", pct(r.usage_percent)],
-  ]), more("完整工程統計", pre(r)));
+    ["最後觀測餘額", r.remaining_usd == null ? display : money(r.remaining_usd)],
+    ["最近觀測時間", r.last_balance_at ? date(r.last_balance_at, "full") : "—"],
+  ]), mute("無改善、無法判定和失敗以變更項目計數。跨機接手計入新工作機取得執行權的輪次。餘額依各帳號最後有效讀值彙整，包含個人另行使用的影響。"),
+  more("完整工程統計", pre(r)));
 }
 
 function reports() {
@@ -123,7 +130,7 @@ function reports() {
   const weekly = [...(state.data.weekly || [])].sort((a,b) => String(b.started_at).localeCompare(String(a.started_at)));
   const summary = weekly[0];
   return card(cardTop("成果報表", tabs),
-    summary && box("padded", note(`週一彙整 · ${date(summary.started_at)} 排程共 ${summary.job_count} 筆工作、${summary.mr_count} 筆 MR。${summary.unknown_count ? "尚有 " + summary.unknown_count + " 筆待對帳。" : ""}產生於 ${date(summary.generated_at)}，資料更新於 ${date(summary.updated_at)}。`)),
+    summary && box("padded", note(`週一彙整 · ${date(summary.started_at)} 排程共 ${summary.job_count} 筆工作、${summary.mr_count} 筆 MR。無改善 ${summary.no_gain} 項、無法判定 ${summary.inconclusive} 項、交接 ${summary.handoffs} 次。${summary.unknown_count ? "尚有 " + summary.unknown_count + " 筆待對帳。" : ""}產生於 ${date(summary.generated_at)}，資料更新於 ${date(summary.updated_at)}。`)),
     holder, box("footnote", "金額依已結算收據歸屬。明細到期或群組可能識別個人時，金額與使用率會隱藏。"));
 }
 

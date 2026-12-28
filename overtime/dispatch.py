@@ -123,17 +123,35 @@ class Dispatch:
         self.db["snapshots"][sid] = row
         w.update(sequence=seq, snapshot_id=sid, last_snapshot_id=sid)
         eligible = valid and self.balance(w) > 0
-        if eligible:
-            # The denominator includes all eligible payers, not just winners.
-            # Record a person's first reading once per applicable cycle.
-            for job in self.eligible_jobs(w):
+        # Non-winners participate too. A final reading may arrive after the
+        # job has changed hands, when the old device is no longer eligible.
+        for job in self.eligible_jobs(w):
+            cycle = self.db["cycles"][job["cycle_id"]]
+            if eligible:
                 self.starting_balance(w, job, row)
+            if not valid:
+                cycle.setdefault("unreadable", {})[w["subject"]] = True
+            else:
+                cycle.get("unreadable", {}).pop(w["subject"], None)
+        attempt = self.db["attempts"].get(data.get("attempt_id"))
+        if valid and attempt and attempt["worker_id"] == w["worker_id"] and attempt["period_id"] == self.period:
+            self.record_reading(self.db["cycles"][attempt["cycle_id"]], row)
         return 200, dict(snapshot_id=sid, valid_until=row["valid_until"],
                          valid=bool(valid), eligible=eligible, received_at=self.ts)
 
     def starting_balance(self, worker, job, snapshot):
-        totals = self.db["cycles"][job["cycle_id"]]["balances"]
-        totals.setdefault(worker["subject"], snapshot["remaining_usd"])
+        cycle = self.db["cycles"][job["cycle_id"]]
+        cycle["balances"].setdefault(worker["subject"], snapshot["remaining_usd"])
+        self.record_reading(cycle, snapshot)
+
+    def record_reading(self, cycle, snapshot):
+        subject = snapshot["subject"]
+        if subject not in cycle["balances"] or self.ts > cycle["deadline"]:
+            return
+        refs = cycle.setdefault("last_readings", {})
+        previous = self.db["snapshots"].get(refs.get(subject))
+        if not previous or previous["observed_at"] <= snapshot["observed_at"]:
+            refs[subject] = snapshot["snapshot_id"]
 
     def current_snapshot(self, w):
         s = self.db["snapshots"].get(w["snapshot_id"])
@@ -261,6 +279,10 @@ class Dispatch:
                  round_id=c.get("round_id") if j["phase"] == "REPAIR" else None,
                  revision_id=c["revision_id"], started_at=self.ts, outcome=None,
                  sequence=0, call_id=None)
+        if j.get("last_worker_id") and j["last_worker_id"] != w["worker_id"]:
+            counts = j.setdefault("handoffs", {})
+            counts[j["cycle_id"]] = counts.get(j["cycle_id"], 0) + 1
+        j["last_worker_id"] = w["worker_id"]
         self.db["attempts"][aid] = a
         # A device cannot take its next lease until it settles this one.
         # Keep one opaque comparison value on that credential, never a permit.

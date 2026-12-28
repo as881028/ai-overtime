@@ -27,7 +27,7 @@ class Views:
         return rows[:500]
 
     def job_view(self, j):
-        result = omit(j, "changes", "templates", "instruction", "payer", "cycles", "requested_worker")
+        result = omit(j, "changes", "templates", "instruction", "payer", "cycles", "requested_worker", "last_worker_id")
         result["blocked_repairs"] = self.active_blocks(j)
         if time_of(j["created_at"]) <= self.now-timedelta(days=180):
             result["amount_usd"] = None
@@ -109,6 +109,16 @@ class Views:
             visible = (details and bool(balances)
                        and all(len(c["balances"]) > 1 for c in participating)
                        and len({tuple(sorted(c["balances"])) for c in participating}) == 1)
+            # Never infer the last reading by subtracting platform spending.
+            unreadable = {s for c in cycles for s in c.get("unreadable", {})}
+            latest = {}
+            if visible and len({period for period, _ in balances}) == 1:
+                for cycle in sorted(participating, key=lambda c:c["started_at"]):
+                    for subject, sid in cycle.get("last_readings", {}).items():
+                        reading = self.db["snapshots"].get(sid)
+                        if reading and reading["observed_at"] >= latest.get(subject, {}).get("observed_at", ""):
+                            latest[subject] = reading
+            disclose = bool(latest) and len(latest) == len(balances)
             total = amount(balances.values())
             spent = amount(c["amount_usd"] for c in calls if c["state"] == "ended")
             usage = (float(round(spent * 100/total, 2)) if visible and total and not unknown
@@ -121,6 +131,9 @@ class Views:
                        if c.get("result_cycle_id", j["cycles"][-1]) in ids]
             failed = sum(j["state"] == "FAILED" for j in current)
             completed = sum(j["state"] == "COMPLETED" for j in current)
+            merged = sum(m["state"] == "merged" for m in mrs)
+            handoffs = sum(count for j in jobs + archived for cycle_id, count in j.get("handoffs", {}).items()
+                           if cycle_id in ids)
             modified = sum(any(h.get("cycle_id") in ids for h in m.get("history", [])[1:])
                            for m in self.db["mrs"].values())
             last = max([start] + [j.get("updated_at", start) for j in jobs+archived] +
@@ -132,7 +145,13 @@ class Views:
                 started_at=start, job_count=len(jobs)+len(archived), completed=completed, failed=failed,
                 waiting=sum(j["state"] not in FINAL for j in current),
                 carried_forward=len(jobs)+len(archived)-len(current),
-                mr_count=len(mrs), merged=sum(m["state"] == "merged" for m in mrs),
+                handoffs=handoffs, cancelled=sum(j["state"] == "CANCELLED" for j in current),
+                no_gain=sum(c.get("result_verdict") == "no_gain" for c in results),
+                inconclusive=sum(c.get("result_verdict") == "unknown" for c in results),
+                failed_changes=sum(c["state"] == "FAILED" for c in results),
+                reviews=sum(c["state"] == "REVIEWED" for c in results),
+                revisions=sum(j.get("kind") == "revise" for j in current),
+                mr_count=len(mrs), merged=merged, merge_percent=round(100*merged/len(mrs), 2) if mrs else None,
                 opened=sum(m["state"] == "opened" for m in mrs),
                 closed=sum(m["state"] == "closed" for m in mrs), updated_mrs=modified,
                 first_pass=sum(c["repair_count"] == 0 and c["state"] == "PUBLISHED" for c in results),
@@ -141,6 +160,9 @@ class Views:
                 bugs=sum(m["kind"] == "bug" for m in mrs),
                 spent_usd=usd(spent) if visible and not unknown else None,
                 starting_usd=usd(total) if visible else None, usage_percent=usage,
+                unreadable_accounts=len(unreadable) if details else None,
+                remaining_usd=usd(amount(s["remaining_usd"] for s in latest.values())) if disclose else None,
+                last_balance_at=max(s["observed_at"] for s in latest.values()) if disclose else None,
                 unknown_count=unknown, expired=not details))
         return sorted(reports, key=lambda x:x["started_at"], reverse=True)
 
@@ -162,7 +184,7 @@ class Views:
                 if c["state"] in UNRESOLVED]
         reports = self.reports()
         generated = {row["cycle_id"]: row["generated_at"] for row in self.db["weekly"].values()}
-        weekly = [dict(omit(report, "starting_usd", "spent_usd", "usage_percent"),
+        weekly = [dict(omit(report, "starting_usd", "spent_usd", "usage_percent", "remaining_usd", "last_balance_at"),
                        generated_at=generated[report["cycle_id"]])
                   for report in reports if report["cycle_id"] in generated]
         archived_repairs = []

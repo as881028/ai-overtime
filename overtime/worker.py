@@ -429,6 +429,7 @@ class Worker:
         _, snap = self.client.post("/quota-snapshots", dict(
             period_id=period, pool_id="mock", observed_at=iso(now),
             sequence=self.state["sequence"], subject=subject,
+            attempt_id=self.task["attempt_id"] if self.task else None,
             status="OK" if balance is not None else "ERROR", minimum_usd=money(minimum),
             remaining_usd=money(balance) if balance is not None else None,
         ))

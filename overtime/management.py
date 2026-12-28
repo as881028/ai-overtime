@@ -98,6 +98,8 @@ class Management:
         if "worker_version" in data:
             s["worker_version"] = identifier(data["worker_version"]) if data["worker_version"] else ""
         s["version"] += 1
+        for cycle in self.db["cycles"].values():
+            self.update_schedule_window(cycle)
         self.event("更新部門排程與執行設定")
         return 200, s
 

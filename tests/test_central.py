@@ -695,6 +695,7 @@ class CentralTests(unittest.TestCase):
                 self.assertEqual([r["mr_count"] for r in reports], [1, 0])
                 self.assertEqual([r["completed"] for r in reports], [1, 0])
                 self.assertEqual([r["carried_forward"] for r in reports], [0, 1])
+                self.assertEqual([r["handoffs"] for r in reports], [1, 0])
             self.now += timedelta(days=181)
             with self.app.store.transaction() as tx:
                 prune(Service(tx, self.now, self.app.lab))
@@ -709,6 +710,7 @@ class CentralTests(unittest.TestCase):
         c2 = self.worker("chris", remaining_usd="100.00")
         idle = self.worker("busy", idle=False)
         self.assertEqual(idle.step(), "ACTIVE")
+        self.assertEqual(self.worker("unreadable", remaining_usd="invalid").step(), "QUOTA_ERROR")
         post = a.client.post
         def race(path, body, **kwargs):
             if path == "/leases/claim":
@@ -728,6 +730,10 @@ class CentralTests(unittest.TestCase):
         self.assertEqual((report["starting_usd"], report["spent_usd"], report["usage_percent"]),
                          ("123.00", "3.50", 2.85))
         self.assertEqual(report["mr_count"], 1)
+        self.assertEqual(report["unreadable_accounts"], 1)
+        self.assertEqual(report["remaining_usd"], "119.50")
+        self.assertTrue(report["last_balance_at"])
+        self.assertEqual(report["handoffs"], 1)
 
     def test_below_minimum_snapshot_does_not_unhide_single_payer(self):
         self.select()
@@ -1399,6 +1405,85 @@ class CentralTests(unittest.TestCase):
         self.assertNotIn("validation", older)
         self.assertNotIn("benchmark", older)
         self.assertEqual(newer["ci"]["candidate_sha"], data["head_sha"])
+
+    def test_reports_separate_no_improvement_and_inconclusive_changes(self):
+        self.select(scenario="no_gain", enabled_steps=["MEMORY", "BUG_FIX"])
+        self.select("reports", scenario="ambiguous")
+        self.now += timedelta(minutes=1)
+        self.app.tick()
+        w = self.worker()
+        for _ in range(12):
+            if w.step() == "IDLE":
+                break
+            while self.app.tick():
+                pass
+        self.assertEqual(len(self.state()["jobs"]), 2)
+        self.now += timedelta(days=3)
+        self.app.tick()
+        for _ in range(2):
+            self.sign_in()
+            state = self.state()
+            rows = [state["weekly"][0], state["reports"][0]]
+            for group in ("week", "month"):
+                rows.append(self.app.request("GET", "/reports", session=self.session,
+                                             query={"group":group})[1]["reports"][0])
+            for row in rows:
+                self.assertEqual((row["job_count"], row["completed"], row["mr_count"]), (2, 2, 0))
+                self.assertEqual((row["no_gain"], row["inconclusive"], row["handoffs"]), (2, 1, 0))
+                self.assertEqual((row["failed_changes"], row["unknown_count"]), (0, 0))
+                self.assertIsNone(row["merge_percent"])
+            self.now += timedelta(days=181)
+            with self.app.store.transaction() as tx:
+                prune(Service(tx, self.now, self.app.lab))
+
+    def reserve_revision(self, mr):
+        return self.start(action="revise", mr_id=mr["id"], expected_head_sha=mr["head_sha"],
+                          reason="核對新版本", mode="scheduled")
+
+    def test_future_reservation_does_not_override_shorter_or_longer_scan_window(self):
+        self.select()
+        self.drain(self.worker(), self.start())
+        jid = self.reserve_revision(self.state()["mrs"][0])
+        self.select("reports")
+        self.api("/settings", dict(version=1, duration_hours=1), "PATCH")
+        end = iso(self.now + timedelta(minutes=61))
+        self.now += timedelta(minutes=1)
+        self.app.tick()
+        scheduled = [j for j in self.state()["jobs"] if j["state"] == "QUEUED"]
+        self.assertEqual(len(scheduled), 2)
+        self.assertEqual({j["deadline"] for j in scheduled}, {end})
+        self.api("/settings", dict(version=2, duration_hours=6), "PATCH")
+        self.now += timedelta(hours=2)
+        self.app.tick()
+        self.assertEqual(self.worker("bob").step(), "IDLE")
+        self.assertEqual(self.api("/jobs/"+jid)["job"]["state"], "CANCELLED")
+        scan = next(j for j in self.state()["jobs"] if j["repo_id"] == "reports")
+        self.assertEqual((scan["state"], scan["amount_usd"]), ("WAITING", "0.00"))
+
+    def test_new_revision_after_schedule_change_uses_current_preview(self):
+        self.select()
+        self.select("reports")
+        w = self.worker()
+        for rid in ("search-api", "reports"):
+            self.drain(w, self.start(repo_id=rid))
+        m1, m2 = self.state()["mrs"]
+        self.api("/settings", dict(version=1, duration_hours=1), "PATCH")
+        first = self.reserve_revision(m1)
+        self.api("/settings", dict(version=2, duration_hours=3), "PATCH")
+        second = self.reserve_revision(m2)
+        self.select("inventory")
+        self.now += timedelta(minutes=1)
+        self.app.tick()
+        jobs = {j["job_id"]:j for j in self.state()["jobs"]}
+        scan = next(j for j in jobs.values() if j["repo_id"] == "inventory")
+        self.assertEqual(jobs[first]["cycle_id"], jobs[second]["cycle_id"])
+        self.assertEqual(jobs[first]["deadline"], iso(self.now + timedelta(hours=1)))
+        for j in (jobs[second], scan):
+            self.assertEqual(j["deadline"], iso(self.now + timedelta(hours=3)))
+        self.now += timedelta(hours=2)
+        self.app.tick()
+        self.assertEqual(self.api("/jobs/"+first)["job"]["state"], "CANCELLED")
+        self.assertEqual(self.api("/jobs/"+second)["job"]["state"], "QUEUED")
 
     def test_unsafe_candidate_cannot_reach_gitlab(self):
         w = self.worker()
