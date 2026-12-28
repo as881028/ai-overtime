@@ -83,16 +83,25 @@ Worker 領工後的操作帶入 `attempt_id`、`generation`、`epoch`、`run_id`
 |---|---|
 | GET /workers、POST /registration-codes | 查詢註冊、在線、額度及錯誤狀態。產生有期限的一次性碼，僅簽發時顯示原值 |
 | POST /repos/sync、GET /repos、PATCH /repos/{id} | 同步可見清單、分頁搜尋、儲存勾選和模板。更新需核對設定版本 |
-| POST /jobs、GET /jobs/{id}、GET /jobs/{id}/events | 全部、指定 Repo、指定 Worker、重跑。查狀態與去識別化事件，可依事件 ID 接續讀取 |
+| POST /action-previews | 回傳一次性 preview_id、動作、範圍、版本、計費對象或配對規則、時段、截止和預覽有效期限。只讀中央有效資訊，不觸發模型或開啟瀏覽器 |
+| POST /jobs、GET /jobs/{id}、GET /jobs/{id}/events | 全部、指定 Repo、指定 Worker、重跑。POST 需 preview_id。查狀態與去識別化事件，可依事件 ID 接續讀取 |
 | GET /operations、POST /operations/{id}/reconcile | 管理員列出未決操作，要求依可信來源重新對帳。無證據時仍為未知，不能按鈕強制成功 |
-| POST /repair-chains/{id}/reopen | 管理員核對失敗原因並提交理由和原鏈版本。原子建立關聯請求與新鏈，舊鏈保留。同一原鏈不能開出兩條新鏈，仍須正常取得派工授權 |
-| POST /controls、GET /controls/{id} | 針對全域、Repo、Worker 或工作執行暫停、急停、取消與恢復。分別回報已要求、已生效與未確認 |
+| POST /repair-chains/{id}/reopen | 管理員核對失敗原因並提交理由和原鏈版本。原子以相符的 preview_id 建立關聯請求與新鏈，舊鏈保留。同一原鏈不能開出兩條新鏈，仍須正常取得派工授權 |
+| POST /controls、GET /controls/{id} | 全域、Repo、Worker 或工作的暫停、急停、取消與恢復。回報 stop_id、control_version、範圍及已要求、已生效或未確認狀態。取消為終態 |
 | GET /prompts、POST /prompts/{id}/versions、PATCH /prompts/{id} | 查閱、建立版本、啟停及切換生效版本 |
 | GET /merge-requests、GET /merge-requests/{id} | 統一查詢 GitLab 狀態、差異摘要、證據與網址 |
-| POST /merge-requests/{id}/review | 以操作者本人額度建立唯讀複審。帶 expected_head_sha，回 202 及追蹤 ID |
-| POST /merge-requests/{id}/revise | 建立附意見的原 MR 修改請求。帶 expected_head_sha、執行時機與理由，回 202 及追蹤 ID |
+| POST /merge-requests/{id}/review | 以操作者本人額度建立唯讀複審。帶 preview_id、expected_head_sha，回 202 及追蹤 ID |
+| POST /merge-requests/{id}/revise | 建立附意見的原 MR 修改請求。帶 preview_id、expected_head_sha、執行時機與理由，回 202 及追蹤 ID |
 | GET /reports、GET /settings、PATCH /settings | 彙總週／月／趨勢、排程和部門參數。寫入時核對版本並稽核 |
 | POST /gitlab/events | 驗證來源與事件 ID，去重後向 GitLab 核對最新狀態。實際接法待 [I07](14-company-integration.md) 確認 |
+
+### 延遲首次送達與重送
+
+人工發起可能消費額度的操作時，畫面先讀中央預覽。伺服器保存已展示的操作者、動作、範圍、世代、控制版本、MR 版本與執行條件。立即模式綁定當前 period_id、原截止與允許的計費人範圍。立即複審與立即修改只允許本人。預約模式綁定唯一的未來 cycle_id 及派工規則，在該輪開始前即須受理。無法從可信資料確定時段時拒絕預覽，不根據送達時間補猜。
+
+提交時傳回 preview_id。中央在同一交易驗證授權、條件、版本、預覽期限及尚未受理，並建立唯一請求。重送已受理的相同操作只回原收據，即使用不同請求鍵也不能再派工。首次送達時跨週、超時、錯過指定輪次或版本不符回 409，需重新顯示預覽並由操作者明確發起。即使已受理，領工和每次付費仍須複查時段，不得順延。預覽無法取代本機額度快照。
+
+所有解除限制的操作，包括本機恢復，均需帶入 `generation`、`expected_stop_id`、`expected_control_version`。版本不合回 409，必須重新查閱目前原因及未決操作，不能自動用新版本重送。手動啟動、複審、退回及維運變更同樣帶入當前世代及適用控制版本，延遲請求不得跨過一次停用再自動執行。
 
 ## 失敗契約
 

@@ -13,7 +13,7 @@
 | 額度快照 | snapshot_id、worker_id、billing_subject、pool_id、period_id、sequence、observed_at、received_at、remaining_usd、valid_until、status | 依裝置、計費主體、額度池、週期及來源序號去重。同帳號跨裝置比較觀測時間，順序不明時重查 |
 | Repo 與設定 | repo_id、gitlab_project_id、selected、target_branch、enabled_steps、config_version、last_analyzed_sha | 同一 GitLab 實例及專案 ID 唯一，名稱或路徑可變 |
 | Prompt | template_id、version、body、enabled、updated_by | 模板版本不可覆寫，工作建立時固定版本組合 |
-| 排程與控制 | schedule_id、timezone、starts_at、ends_at、enabled、scope、stop_state、updated_by | 每個輪次記錄採用的時區與起訖。停止狀態跨重啟保留 |
+| 排程與控制 | schedule_id、timezone、starts_at、ends_at、enabled、scope、stop_id、stop_state、control_version、updated_by | 每個輪次記錄採用的時區與起訖。停止狀態跨重啟保留 |
 | 任務 job | job_id、repo_id、kind、state、phase、base_sha、policy_version、requested_by、reason | 跨週保留同一工作。只有一張單能持有該 Repo 執行權 |
 | 派工輪次 | cycle_id、mode、starts_at、ends_at、requested_by、required_subject | 排程按實際時段去重。人工立即請求使用獨立輪次，複審與立即修改指定本人 |
 | 輪次工作 | cycle_id、repo_id、job_id、kind | 同一輪每個 Repo 最多一筆一般掃描。接續舊單也占本輪掃描名額。MR 後續請求另按 request_id 去重 |
@@ -23,6 +23,7 @@
 | 修復紀錄 | issue_key、repair_chain_id、round_id、attempt_no、status、previous_chain_id | 同一問題最多一條未結束的鏈。每鏈每輪唯一，次數以已授予的輪次計算。禁止依 job_id 重設 |
 | 付費操作 | call_id、attempt_id、run_id、billing_subject、pool_id、period_id、snapshot_id、model、send_before、state、receipt_ref | 同一人最多一筆尚未確認結束的推論。每次核可只對該次操作有效，收據按來源及交易號去重 |
 | 候選版本 | revision_id、change_id、base_sha、candidate_sha、candidate_digest、rules_version、profile_digest、expected_head_sha | 候選及其驗收輸入不可變。同一成果可產生多個版本，僅目前版本可發佈 |
+| 人工操作預覽 | preview_id、actor_id、generation、control_versions、action、scope、mode、expected_head_sha、required_subject、period_id、cycle_id、deadline、expires_at、accepted_request_id | 由中央保存，綁定操作者與原點選條件。一次受理，預覽本身無權派工 |
 | MR 後續請求 | request_id、publication_id、job_id、requested_by、expected_head_sha、mode、billing_subject、deadline | 複審及退回關聯原發佈紀錄。立即請求綁定操作者，排程修改在派工時決定計費人 |
 | Session 與驗證 | run_id、change_id、revision_id、session_id、purpose、candidate_digest、rules_version、pipeline_id、verdict、evidence_ref | 保存識別碼與證據參照，不存對話。驗證 Session 不得等於任何產生該候選的 Session |
 | MR 發佈 | publication_id、change_id、project_id、source_branch、target_branch、mr_iid、head_sha、state、url | 同一發佈鍵僅一筆，GitLab 專案與 MR IID 唯一。退回修改沿用同筆 |
@@ -61,6 +62,14 @@
 - 接收進度、檢查點、續租、付費核可及結果時，在同一交易比較目前持有人、世代、epoch、run_id、階段、授權及伺服器時間。時間到期即失效。終止、過期或已結束的執行不能靠續租復活。
 - 大型檔案先暫存。完成檢查後再比一次執行權，僅讓比最新序號大的完整檢查點成為恢復來源。結果的接收與關閉該階段必須原子完成，即使改用另一個請求鍵，也只能接納一次。非同步處理再核對工作、當前版本和停止狀態。
 - CI、發佈與認列帳單各有自己的核對鍵。舊 Worker 補報費用不能重開工作。恢復工作時若基準或開啟中的 MR 已變，先重新比對範圍、產生新候選及重驗，不得直接套用舊通過結論。
+
+## 停止與恢復的順序
+
+每一項獨立限制均綁定世代、範圍、控制來源、類別與不可重用的 stop_id。全域、Repo、工作、裝置及員工本人限制可同時存在。只要有一項適用的限制仍有效，就拒絕其禁止的操作。每次新增或解除限制遞增對應 control_version。相同請求鍵重送只回收據，不會再建立一次停止。
+
+- 恢復時必須指向明確的停止事件，重新檢查操作者、範圍、控制類別、當前世代及版本。在交易內只解除相符的那一項。已被取代或失效時拒絕。解除全域停止不能覆蓋本機暫停，員工本人也不能解除管理員停用。
+- 領工、續租、核可推論與取得發佈操作均與適用的停止控制序列化。停止時使受影響的執行權失效。解除不會讓已失效的租約、付費許可、操作意圖或延遲抵達的舊執行請求復活。暫停新派工僅影響新指派。
+- 還原備份後，重新核對仍需維持的限制並在新世代重新登記。所有先前的恢復請求均不得生效。
 
 ## 交易邊界
 

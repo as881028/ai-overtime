@@ -172,6 +172,58 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(sum(totals.values()), 130)
 
 
+class DelayedRequestTests(unittest.TestCase):
+    def test_first_delivery_cannot_roll_forward(self):
+        accepted = {}
+
+        def submit(preview, now, current_period, requested_cycle):
+            key, original_period, original_cycle, expires = preview
+            if key in accepted:
+                return accepted[key]
+            if now >= expires or (current_period, requested_cycle) != (original_period, original_cycle):
+                return None
+            accepted[key] = len(accepted) + 1
+            return accepted[key]
+
+        review = ("review", "week1", None, 90)
+        scheduled = ("revise", None, "friday", 100)
+        self.assertIsNone(submit(review, 80, "week2", None))
+        self.assertIsNone(submit(scheduled, 100, None, "friday"))
+        self.assertIsNone(submit(scheduled, 99, None, "later"))
+        self.assertEqual(accepted, {})
+        self.assertEqual(submit(("new", "week2", None, 190), 120, "week2", None), 1)
+        self.assertEqual(submit(("new", "week2", None, 190), 121, "week2", None), 1)
+        self.assertEqual(len(accepted), 1)
+
+    def test_stale_resume_cannot_clear_a_new_stop_or_employee_pause(self):
+        stops = {"global": "S1", "employee": "P1"}
+
+        def resume(scope, expected):
+            if stops.get(scope) != expected:
+                return False
+            del stops[scope]
+            return True
+
+        self.assertTrue(resume("global", "S1"))
+        stops["global"] = "S2"
+        self.assertFalse(resume("global", "S1"))
+        self.assertTrue(resume("global", "S2"))
+        self.assertEqual(stops, {"employee": "P1"})
+
+    def test_report_cannot_reconstruct_a_single_person_balance(self):
+        def report(subjects, *, expired=False, persistent=False, identifiable=False):
+            data = {"jobs": 2}
+            if len(set(subjects)) > 1 and not (expired or persistent or identifiable):
+                data.update(cost=20, usage=0.25)
+            return data
+
+        self.assertEqual(report(["a", "a"]), {"jobs": 2})
+        self.assertEqual(report(["a", "b"], identifiable=True), {"jobs": 2})
+        self.assertEqual(report(["a", "b"], expired=True), {"jobs": 2})
+        self.assertEqual(report(["a", "b"], persistent=True), {"jobs": 2})
+        self.assertIn("usage", report(["a", "b"]))
+
+
 class RecoveryTests(unittest.TestCase):
     def test_restore_invalidates_unused_and_previously_consumed_codes(self):
         codes = {"unused": "old", "used-after-backup": "old", "new": "restored"}
