@@ -87,6 +87,42 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(state["jobs"][0]["state"], "COMPLETED")
         return state["mrs"][0]
 
+    def test_paid_last_step_survives_zero_balance_poll_and_renewal(self):
+        self.alice.clock = lambda: self.now.timestamp()
+        self.assertEqual(self.alice.step(), "QUEUED")
+        self.now += timedelta(seconds=1)
+        run = self.alice.runner
+        def slow(task, root, poll):
+            result = run(task, root, poll)
+            self.now += timedelta(seconds=16)
+            poll()
+            self.now += timedelta(seconds=16)
+            return result
+        self.alice.runner = slow
+        self.assertEqual(self.alice.step(), "WAITING")
+        self.app.tick()
+        self.assertEqual(self.alice.step(), "NO_BALANCE")
+        self.publish()
+        self.assertEqual(self.state()["jobs"][0]["amount_usd"], "3.00")
+        self.assertEqual([a["phase"] for a in self.bob.client.claims], ["VERIFY"])
+
+    def test_funding_for_next_request_is_independent_of_result_delivery(self):
+        self.alice.clock = lambda: self.now.timestamp()
+        self.alice.mocks["remaining_usd"] = "1.25"
+        run = self.alice.runner
+        def slow(task, root, poll):
+            result = run(task, root, poll)
+            self.now += timedelta(seconds=16)
+            return result
+        self.alice.runner = slow
+        self.assertEqual(self.alice.step(), "QUEUED")
+        self.assertEqual(self.alice.step(), "NO_BALANCE")
+        self.assertEqual(len(self.alice.client.claims), 1)
+        self.assertEqual(self.bob.step(), "WAITING")
+        self.app.tick()
+        self.publish()
+        self.assertEqual(self.state()["jobs"][0]["amount_usd"], "3.00")
+
     def test_spent_worker_hands_off_to_verification_without_repeating_optimization(self):
         self.prepare_candidate()
         self.assertEqual(self.alice.step(), "NO_BALANCE")

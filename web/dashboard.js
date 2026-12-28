@@ -121,7 +121,7 @@ function reports() {
   const weekly = [...(state.data.weekly || [])].sort((a,b) => String(b.started_at).localeCompare(String(a.started_at)));
   const summary = weekly[0];
   return card(cardTop("成果報表", tabs),
-    summary && box("padded", note(`週一彙整 · ${date(summary.started_at)} 排程共 ${summary.job_count} 筆工作、${summary.mr_count} 筆 MR。`)),
+    summary && box("padded", note(`週一彙整 · ${date(summary.started_at)} 排程共 ${summary.job_count} 筆工作、${summary.mr_count} 筆 MR。${summary.unknown_count ? "尚有 " + summary.unknown_count + " 筆待對帳。" : ""}產生於 ${date(summary.generated_at)}，資料更新於 ${date(summary.updated_at)}。`)),
     holder, box("footnote", "金額依已結算收據歸屬。明細到期或群組可能識別個人時，金額與使用率會隱藏。"));
 }
 

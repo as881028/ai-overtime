@@ -96,7 +96,7 @@ class Dispatch:
         self.db["snapshots"][sid] = row
         w.update(sequence=seq, snapshot_id=sid, last_snapshot_id=sid)
         return 200, dict(snapshot_id=sid, valid_until=row["valid_until"],
-                         eligible=bool(valid and amount > 0), received_at=self.ts)
+                         valid=bool(valid), eligible=bool(valid and amount > 0), received_at=self.ts)
 
     def current_snapshot(self, w):
         s = self.db["snapshots"].get(w["snapshot_id"])

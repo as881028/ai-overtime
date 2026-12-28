@@ -16,7 +16,7 @@ Worker 領工後的操作帶入 `attempt_id`、`generation`、`epoch`、`run_id`
 |---|---|---|
 | POST /workers/register | 一次性註冊碼、裝置識別、版本、能力。中央核對簽發世代、期限、綁定範圍與未使用狀態，原子消耗註冊碼 | 201，Worker ID、綁定與可撤銷裝置授權 |
 | POST /workers/heartbeat | 版本、閒置、可用資源、授權狀態、目前工作 | 200，停止旗標、政策版本、是否進入派工準備 |
-| POST /quota-snapshots | 本機查詢結果、時間、週期及狀態。失敗時餘額為 null | 200，snapshot_id、接收時間、有效期限與可否配對。不上傳 CLI 原始輸出 |
+| POST /quota-snapshots | 本機查詢結果、時間、週期及狀態。失敗時餘額為 null | 200，snapshot_id、接收時間、有效期限、讀值是否有效（valid）與可否配對（eligible）。有效的零餘額可交付已結算成果，不再核可付費。不傳 CLI 原始輸出 |
 | POST /leases/claim | Worker 狀態、有效快照 ID，長輪詢 | 200，唯一執行權與規格。無工作回 204 |
 | POST /leases/{attempt_id}/renew | epoch、進度、快照 ID、階段 | 200，新期限或停止指示。失敗不得自行延長 |
 | POST /attempts/{attempt_id}/calls | 代理提供 call_id、snapshot_id、模型及本次用量上界所需參數，不含 Prompt 和公司 Token | 201，首次核可並記入在途，含 send_before。重送只回 200 狀態，不再授權 |

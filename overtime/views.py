@@ -120,6 +120,11 @@ class Views:
         ops += [dict(id=c["call_id"], state=c["state"], action="CALL", job_id=c["job_id"],
                      created_at=c["created_at"]) for c in self.db["calls"].values()
                 if c["state"] in UNRESOLVED]
+        reports = self.reports()
+        generated = {row["cycle_id"]: row["generated_at"] for row in self.db["weekly"].values()}
+        weekly = [dict(omit(report, "starting_usd", "spent_usd", "usage_percent"),
+                       generated_at=generated[report["cycle_id"]])
+                  for report in reports if report["cycle_id"] in generated]
         return dict(admin=actor, now=self.ts, period_id=self.period, mock=True, stops=stops,
             generation=self.meta["generation"], control_version=self.meta["control_version"],
             sync_error=self.meta.get("sync_error"), operations=ops,
@@ -127,7 +132,7 @@ class Views:
                 if c["mode"]=="scheduled" and c["started_at"]<=self.ts), default=None),
             settings=self.settings, workers=workers, repos=self.db["repos"].values(),
             steps=[dict(id=k,name=v) for k,v in STEPS.items()],
-            prompts=self.db["prompts"].values(), reports=self.reports(), weekly=self.db["weekly"].values(), events=self.events(),
+            prompts=self.db["prompts"].values(), reports=reports, weekly=weekly, events=self.events(),
             jobs=sorted([self.job_view(j) for j in self.db["jobs"].values()],
                         key=lambda x:x["created_at"], reverse=True),
             mrs=[omit(m,"patch","history") for m in self.db["mrs"].values()],

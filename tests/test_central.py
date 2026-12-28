@@ -619,6 +619,50 @@ class CentralTests(unittest.TestCase):
         self.assertEqual(result["job"]["amount_usd"], "3.00")
         self.assertEqual(self.state()["operations"], [])
 
+    def test_weekly_refreshes_late_ci_and_merge_without_new_generation_or_cost(self):
+        self.select()
+        self.now += timedelta(minutes=1)
+        self.app.tick()
+        w = self.worker()
+        w.step()
+        w.step()
+        self.app.tick()
+        w.step()
+        self.now += timedelta(days=3)
+        self.sign_in()
+        self.app.tick()   # Monday summary precedes the delayed CI result
+        first = self.state()["weekly"][0]
+        self.assertEqual(first["mr_count"], 0)
+        self.now += timedelta(minutes=1)
+        self.app.tick()
+        mr = self.state()["mrs"][0]
+        self.now += timedelta(minutes=1)
+        self.api("/mock-gitlab/"+mr["id"]+"/state", dict(state="merged", head_sha=mr["head_sha"]))
+        live = self.state()
+        weekly = live["weekly"][0]
+        self.assertEqual((weekly["mr_count"], weekly["merged"], weekly["completed"]), (1, 1, 1))
+        self.assertEqual(weekly["generated_at"], first["generated_at"])
+        self.assertEqual(weekly["updated_at"], iso(self.now))
+        self.assertEqual(live["jobs"][0]["amount_usd"], "3.00")
+        self.assertFalse(set(weekly) & {"starting_usd", "usage_percent", "spent_usd"})
+
+    def test_weekly_unknown_is_revised_after_receipt_without_inference(self):
+        self.select()
+        self.now += timedelta(minutes=1)
+        self.app.tick()
+        w = self.worker(gateway="timeout")
+        self.assertEqual(w.step(), "OUTCOME_UNKNOWN")
+        self.now += timedelta(days=3)
+        self.sign_in()
+        self.app.tick()
+        self.assertEqual(self.state()["weekly"][0]["unknown_count"], 1)
+        self.now += timedelta(minutes=1)
+        self.assertEqual(w.reconcile(), "RECONCILED")
+        refreshed = self.state()["weekly"][0]
+        self.assertEqual(refreshed["unknown_count"], 0)
+        self.assertEqual(refreshed["updated_at"], iso(self.now))
+        self.assertEqual(self.state()["jobs"][0]["amount_usd"], "1.00")
+
     def test_unsafe_candidate_cannot_reach_gitlab(self):
         w = self.worker()
         self.select(scenario="unsafe")

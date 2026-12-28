@@ -404,7 +404,7 @@ class Worker:
     def now(self):
         return self.anchor + self.clock()
 
-    def _snapshot(self, options, final=False):
+    def _snapshot(self, options, final=False, *, paid=False):
         subject, period = self.state["subject"], self.hb["period_id"]
         now = self.now()
         balance = None
@@ -431,9 +431,12 @@ class Worker:
             if unavailable and self.last_reason != unavailable:
                 self._heartbeat(unavailable)
             return
-        if unavailable:
+        # A zero balance excludes another debit. It must not discard the
+        # current paid result or prevent renewing its delivery lease.
+        if unavailable and not (paid and unavailable == "NO_BALANCE"):
             raise RequestError(unavailable)
-        if not snap.get("eligible") or timestamp(snap["valid_until"]) <= self.now():
+        usable = snap.get("eligible") or (paid and snap.get("valid") is True)
+        if not usable or timestamp(snap["valid_until"]) <= self.now():
             raise RequestError("QUOTA_ERROR")
         self.snapshot = snap["snapshot_id"]
         self.valid_until = timestamp(snap["valid_until"])
@@ -454,7 +457,7 @@ class Worker:
                 or self.task["subject"] != self.state["subject"] or self.hb["stop"]):
             raise RequestError("STOPPED")
 
-    def _poll(self):
+    def _poll(self, *, paid=False):
         options = self._options()
         reason = self._unavailable(options)
         if reason:
@@ -465,7 +468,7 @@ class Worker:
             self._check_lease()
         self.auth.authorize(self.state["subject"], self.now(), options)
         if self.now() >= min(self.next_quota, self.valid_until):
-            self._snapshot(options)
+            self._snapshot(options, paid=paid)
         if self.now() >= self.next_renew:
             _, answer = self._bound("/leases/{id}/renew", {"snapshot_id": self.snapshot})
             if answer["stop"]:
@@ -625,9 +628,10 @@ class Worker:
             if not patch or self.task.get("candidate_digest") != digest(patch):
                 raise RequestError("CHECKPOINT_CORRUPT")
         self._call()
-        self._poll()
+        poll = partial(self._poll, paid=True)
+        poll()
         run = partial(run_session, image=self.image) if self.container else self.runner
-        result = run(self.task, self.workdir, self._poll)
+        result = run(self.task, self.workdir, poll)
         # A completed stage can still be checkpointed on activity or pause.
         # Revocation and emergency stop must not be delayed for a handoff.
         reason = self._unavailable(self._options())
@@ -635,7 +639,7 @@ class Worker:
             self._check_lease()
             self.auth.clear()
         else:
-            self._poll()
+            poll()
         expected = digest(result)
         _, checkpoint = self._bound("/attempts/{id}/checkpoints", {
             "sequence": 1, "result": result, "digest": expected,
@@ -645,7 +649,7 @@ class Worker:
         self.checkpoint = checkpoint["checkpoint_id"]
         if reason:
             raise RequestError(reason)
-        self._poll()
+        poll()
         _, response = self._bound("/attempts/{id}/result", {
             "checkpoint_id": self.checkpoint,
             "session_id": self.task["session_id"], "revision_id": self.task.get("revision_id"),

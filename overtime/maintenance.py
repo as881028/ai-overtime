@@ -2,8 +2,7 @@
 from datetime import timedelta
 from zoneinfo import ZoneInfo
 
-from .core import FINAL, UNRESOLVED, iso
-from .views import omit
+from .core import FINAL, UNRESOLVED, iso, time_of
 
 
 def prune(ctx):
@@ -61,15 +60,20 @@ def prune(ctx):
 
 
 def periodic(ctx):
-    today = ctx.now.astimezone(ZoneInfo(ctx.settings["timezone"]))
+    zone = ZoneInfo(ctx.settings["timezone"])
+    today = ctx.now.astimezone(zone)
     if ctx.meta.get("last_prune","")[:10] != ctx.ts[:10]:
         prune(ctx)
     monday = (today-timedelta(days=today.weekday())).date().isoformat()
     if ctx.meta.get("last_monday") != monday:
         # One catch-up per week even if the server was down on Monday.
-        for report in ctx.reports("cycle"):
-            if report["mode"] == "scheduled" and report["started_at"][:10] < monday:
-                ctx.db["weekly"][monday] = omit(report, "starting_usd", "spent_usd", "usage_percent")
-                ctx.event("週報已彙整 " + report["cycle_id"])
-                break
+        cycles = [c for c in ctx.db["cycles"].values() if c["mode"] == "scheduled"
+                  and c.get("triggered") and time_of(c["started_at"]).astimezone(zone).date().isoformat() < monday]
+        if cycles:
+            cycle_id = max(cycles, key=lambda c: c["started_at"])["cycle_id"]
+            # Save the reporting time once. Load counts from the same live
+            # projection as other reports so late receipts cannot diverge.
+            if not any(row["cycle_id"] == cycle_id for row in ctx.db["weekly"].values()):
+                ctx.db["weekly"][monday] = dict(cycle_id=cycle_id, generated_at=ctx.ts)
+                ctx.event("週報已彙整 " + cycle_id)
         ctx.meta["last_monday"] = monday
