@@ -1701,6 +1701,47 @@ class CentralTests(unittest.TestCase):
         self.assertEqual(self.claim(b, self.snapshot(b))[0], 200)
         self.assertIsNone(self.state()["reports"][0]["starting_usd"])
 
+    def test_failed_lookup_delivered_after_scheduled_start_stays_with_manual_cycle(self):
+        self.select()
+        self.select("reports")
+        self.start()
+        self.now += timedelta(seconds=59)
+        alice = self.worker("alice", quota="failed")
+        post = alice.client.post
+        def cross_start(path, body, **kwargs):
+            if path == "/quota-snapshots":
+                self.now += timedelta(seconds=1)
+                self.app.tick()
+            return post(path, body, **kwargs)
+        alice.client.post = cross_start
+        self.assertEqual(alice.step(), "QUOTA_ERROR")
+        counts = {r["mode"]:r["unreadable_accounts"] for r in self.state()["reports"]}
+        self.assertEqual(counts, {"now":1, "scheduled":0})
+        self.now += timedelta(days=3)
+        self.app.tick()
+        self.sign_in()
+        self.assertEqual(self.state()["weekly"][0]["unreadable_accounts"], 0)
+
+    def test_unplaceable_quota_error_revokes_approval_without_inventing_a_cycle(self):
+        self.select()
+        self.start()
+        alice = self.worker("alice")
+        self.snapshot(alice)
+        for seq, observed in enumerate(("invalid", iso(self.now+timedelta(days=1))), 2):
+            reply = alice.client.post("/quota-snapshots", dict(subject="alice", pool_id="mock",
+                period_id=self.state()["period_id"], status="ERROR", sequence=seq,
+                remaining_usd=None, observed_at=observed))[1]
+            self.assertFalse(reply["valid"])
+            state = self.state()
+            self.assertFalse(state["workers"][0]["quota_valid"])
+            self.assertEqual(state["workers"][0]["remaining_usd"], "80.00")
+            self.assertEqual(state["reports"][0]["unreadable_accounts"], 0)
+        with self.app.store.transaction() as tx:
+            prune(Service(tx, self.now, self.app.lab))
+            self.assertIsNotNone(tx["snapshots"].get(reply["snapshot_id"]))
+            prune(Service(tx, self.now + timedelta(days=181), self.app.lab))
+            self.assertIsNone(tx["snapshots"].get(reply["snapshot_id"]))
+
     def test_unsafe_candidate_cannot_reach_gitlab(self):
         w = self.worker()
         self.select(scenario="unsafe")

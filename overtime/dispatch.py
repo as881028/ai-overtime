@@ -104,19 +104,25 @@ class Dispatch:
         valid = (data.get("subject") == w["subject"] and data.get("pool_id") == "mock"
                  and data.get("period_id") == self.period and data.get("status") == "OK"
                  and self.recent(w) and w["ready"] and w["idle"] and not w["pause_id"])
+        # A failed CLI lookup can still have a trustworthy observation time.
+        # Never assign an undated error to a run based on network arrival.
         try:
-            observed = time_of(data["observed_at"])
+            observed = time_of(data.get("observed_at"))
+            if observed > self.now + timedelta(seconds=2):
+                observed = None
+        except Problem:
+            observed = None
+        try:
             amount = money(data["remaining_usd"])
             minimum = money(data.get("minimum_usd", "1.00"))
-            valid = valid and minimum > 0 and -2 <= (self.now - observed).total_seconds() < 75
+            valid = (valid and minimum > 0 and observed is not None
+                     and (self.now - observed).total_seconds() < 75)
         except (Problem, KeyError):
             valid = False
-        if not valid:
-            observed, amount = self.now, None
         expiry = min(self.reset, observed + timedelta(seconds=75)) if valid else self.now
         sid = uid("q")
         row = dict(snapshot_id=sid, subject=w["subject"], worker_id=w["worker_id"],
-                   received_at=self.ts, observed_at=iso(observed), valid_until=iso(expiry),
+                   received_at=self.ts, observed_at=iso(observed) if observed else None, valid_until=iso(expiry),
                    period_id=self.period, pool_id="mock", sequence=seq,
                    remaining_usd=usd(amount) if valid else None, minimum_usd=usd(minimum) if valid else None,
                    status="OK" if valid else "ERROR")
@@ -129,7 +135,9 @@ class Dispatch:
         # compete for. During and after a lease it belongs only to its attempt,
         # even if the job has been delivered or another worker has taken over.
         aid = data.get("attempt_id")
-        if aid is None:
+        if observed is None or data.get("period_id") != self.period:
+            cycles = set()
+        elif aid is None:
             cycles = {j["cycle_id"] for j in self.eligible_jobs(w)}
         else:
             attempt = self.db["attempts"].get(aid) if isinstance(aid, str) else None
@@ -137,11 +145,11 @@ class Dispatch:
                       and attempt["period_id"] == self.period else set())
         for cid in sorted(cycles):
             cycle = self.db["cycles"][cid]
-            if cycle["period_id"] != self.period or not cycle["started_at"] <= self.ts <= cycle["deadline"]:
+            if (cycle["period_id"] != self.period
+                    or not cycle["started_at"] <= self.ts <= cycle["deadline"]
+                    or not cycle["started_at"] <= row["observed_at"] <= cycle["deadline"]):
                 continue
             if valid:
-                if not cycle["started_at"] <= row["observed_at"] <= cycle["deadline"]:
-                    continue
                 cycle.get("unreadable", {}).pop(w["subject"], None)
                 if aid is None and eligible:
                     row.setdefault("claim_cycles", []).append(cid)

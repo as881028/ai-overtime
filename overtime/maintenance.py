@@ -17,7 +17,8 @@ def prune(ctx):
         ("limits","created_at",day180), ("receipts","created_at",day180),
     ):
         for rid, row in db[table].items():
-            if row[key] <= expiry:
+            # An undated failed quota lookup expires from receipt.
+            if (row[key] or row["received_at"]) <= expiry:
                 db[table][rid] = None
     unresolved = set()
     for key, call in db["calls"].items():
