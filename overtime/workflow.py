@@ -175,7 +175,7 @@ class Workflow:
 
     def next_change(self, j, state, reason):
         c = self.current_change(j)
-        c.update(state=state, summary=reason)
+        c.update(state=state, summary=reason, result_cycle_id=j["cycle_id"])
         issue = self.db["issues"].get(c["issue_key"])
         if issue and state == "PUBLISHED":
             issue["resolved"] = True
@@ -383,7 +383,7 @@ class Workflow:
                       module=c["module"], updated_at=self.ts, summary=c["summary"],
                       patch=c["patch"], validation=c["validation"], benchmark=c["benchmark"],
                       ci=c["ci"]["validation"], cycle_id=mr.get("cycle_id", j["cycle_id"]))
-            mr["history"].append(dict(created_at=self.ts, head_sha=c["candidate_sha"],
+            mr["history"].append(dict(created_at=self.ts, cycle_id=j["cycle_id"], head_sha=c["candidate_sha"],
                                       revision_id=c["revision_id"], summary=c["summary"],
                                       validation_id=c["validation_id"]))
             self.db["mrs"][key] = mr

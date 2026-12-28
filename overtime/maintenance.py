@@ -50,8 +50,10 @@ def prune(ctx):
             j.pop("templates",None)
         if end <= day180:
             # Keep only a non-personal contribution to trend counts.
-            db["totals"][key] = dict(cycles=j["cycles"], state=j["state"],
-                repaired=sum(c["repair_count"]>0 and c["state"]=="PUBLISHED" for c in j["changes"]))
+            db["totals"][key] = dict(cycles=j["cycles"], cycle_id=j["cycle_id"], state=j["state"],
+                updated_at=j["updated_at"], changes=[
+                    {field: c[field] for field in ("state", "repair_count", "result_cycle_id")}
+                    for c in j["changes"] if c.get("result_cycle_id")])
             db["jobs"][key] = None
     for mr in db["mrs"].values():
         if mr["state"] in ("closed", "merged") and mr["updated_at"] <= day180:

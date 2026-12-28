@@ -87,18 +87,30 @@ class Views:
             usage = (float(round(spent * 100/total, 2)) if visible and total and not unknown
                      and len({c["period_id"] for c in cycles}) == 1 else None)
             archived = [j for j in self.db["totals"].values() if ids.intersection(j["cycles"])]
-            failed = sum(j["state"] == "FAILED" for j in jobs+archived)
-            completed = sum(j["state"] == "COMPLETED" for j in jobs+archived)
-            last = max([start] + [j["updated_at"] for j in jobs] +
+            # A multi-week job participates once per group. Attribute its
+            # terminal state and each published change only to their own cycles.
+            current = [j for j in jobs + archived if j.get("cycle_id", j["cycles"][-1]) in ids]
+            results = [c for j in jobs + archived for c in j.get("changes", [])
+                       if c.get("result_cycle_id", j["cycles"][-1]) in ids]
+            failed = sum(j["state"] == "FAILED" for j in current)
+            completed = sum(j["state"] == "COMPLETED" for j in current)
+            modified = sum(any(h.get("cycle_id") in ids for h in m.get("history", [])[1:])
+                           for m in self.db["mrs"].values())
+            last = max([start] + [j.get("updated_at", start) for j in jobs+archived] +
                        [m["updated_at"] for m in mrs] +
                        [c.get("ended_at",c["created_at"]) for c in calls])
             reports.append(dict(cycle_id=key, deadline=max(c["deadline"] for c in cycles),
                 generated_at=self.ts, updated_at=last, complete=not unknown and
-                all(j["state"] in FINAL for j in jobs), mode=cycles[0]["mode"] if group=="cycle" else group,
+                all(j["state"] in FINAL for j in current), mode=cycles[0]["mode"] if group=="cycle" else group,
                 started_at=start, job_count=len(jobs)+len(archived), completed=completed, failed=failed,
-                waiting=sum(j["state"] not in FINAL for j in jobs),
+                waiting=sum(j["state"] not in FINAL for j in current),
+                carried_forward=len(jobs)+len(archived)-len(current),
                 mr_count=len(mrs), merged=sum(m["state"] == "merged" for m in mrs),
-                repaired=sum(c["repair_count"] > 0 and c["state"] == "PUBLISHED" for j in jobs for c in j["changes"]) + sum(j["repaired"] for j in archived),
+                opened=sum(m["state"] == "opened" for m in mrs),
+                closed=sum(m["state"] == "closed" for m in mrs), updated_mrs=modified,
+                first_pass=sum(c["repair_count"] == 0 and c["state"] == "PUBLISHED" for c in results),
+                repaired=sum(c["repair_count"] > 0 and c["state"] == "PUBLISHED" for c in results),
+                exhausted=sum(c["repair_count"] >= 3 and c["state"] == "FAILED" for c in results),
                 bugs=sum(m["kind"] == "bug" for m in mrs),
                 spent_usd=usd(spent) if visible and not unknown else None,
                 starting_usd=usd(total) if visible else None, usage_percent=usage,

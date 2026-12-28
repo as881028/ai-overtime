@@ -95,8 +95,17 @@ class Dispatch:
                    remaining_usd=usd(amount) if valid else None, status="OK" if valid else "ERROR")
         self.db["snapshots"][sid] = row
         w.update(sequence=seq, snapshot_id=sid, last_snapshot_id=sid)
+        if valid and amount > 0 and self.balance(w) > 0:
+            # The denominator includes all eligible payers, not just winners.
+            # Record a person's first reading once per applicable cycle.
+            for job in self.eligible_jobs(w):
+                self.starting_balance(w, job, row)
         return 200, dict(snapshot_id=sid, valid_until=row["valid_until"],
                          valid=bool(valid), eligible=bool(valid and amount > 0), received_at=self.ts)
+
+    def starting_balance(self, worker, job, snapshot):
+        totals = self.db["cycles"][job["cycle_id"]]["balances"]
+        totals.setdefault(worker["subject"], snapshot["remaining_usd"])
 
     def current_snapshot(self, w):
         s = self.db["snapshots"].get(w["snapshot_id"])
@@ -165,6 +174,7 @@ class Dispatch:
             if funds <= 0:
                 continue
             for j in self.eligible_jobs(w):
+                self.starting_balance(w, j, self.current_snapshot(w))
                 jid = j["job_id"]
                 jobs[jid] = j
                 candidates.setdefault(jid, []).append((funds, w.get("last_claim", ""), wid))
@@ -223,8 +233,6 @@ class Dispatch:
                  sequence=0, call_id=None)
         self.db["attempts"][aid] = a
         self.db["cycles"][j["cycle_id"]]["participants_started"] = True
-        totals = self.db["cycles"][j["cycle_id"]]["balances"]
-        totals.setdefault(w["subject"], self.current_snapshot(w)["remaining_usd"])
         j.update(worker_id=w["worker_id"], attempt_id=aid)
         self.set_phase(j, j["phase"], "RUNNING")
         task = self.task_data(j)

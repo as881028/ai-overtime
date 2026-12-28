@@ -663,6 +663,67 @@ class CentralTests(unittest.TestCase):
         self.assertEqual(refreshed["updated_at"], iso(self.now))
         self.assertEqual(self.state()["jobs"][0]["amount_usd"], "1.00")
 
+    def test_later_week_repair_is_credited_once_across_year_and_archival(self):
+        self.select(scenario="repair")
+        self.now += timedelta(minutes=1)
+        self.app.tick()
+        jid = self.state()["jobs"][0]["job_id"]
+        w = self.worker("alice", remaining_usd="2.00")
+        w.step()
+        w.step()
+        self.app.tick()
+        self.now += timedelta(days=3)
+        self.app.tick()
+        self.now += timedelta(days=4)
+        self.sign_in()
+        self.app.tick()
+        self.drain(self.worker("bob"), jid)
+        self.now += timedelta(days=3)
+        self.app.tick()
+        for _ in range(2):
+            self.sign_in()
+            monthly = self.app.request("GET", "/reports", session=self.session,
+                                       query={"group":"month"})[1]["reports"]
+            self.assertEqual([m["cycle_id"] for m in monthly], ["2027-01", "2026-12"])
+            for reports in (self.state()["weekly"], monthly):
+                self.assertEqual([r["repaired"] for r in reports], [1, 0])
+                self.assertEqual([r["mr_count"] for r in reports], [1, 0])
+                self.assertEqual([r["completed"] for r in reports], [1, 0])
+                self.assertEqual([r["carried_forward"] for r in reports], [0, 1])
+            self.now += timedelta(days=181)
+            with self.app.store.transaction() as tx:
+                prune(Service(tx, self.now, self.app.lab))
+
+    def test_cycle_counts_ready_nonwinner_once_but_excludes_ineligible_accounts(self):
+        self.select()
+        self.now += timedelta(minutes=1)
+        self.app.tick()
+        a = self.worker("alice", remaining_usd="3.00", cost_usd="1.50")
+        b = self.worker("bob", remaining_usd="20.00")
+        c = self.worker("chris", remaining_usd="100.00")
+        c2 = self.worker("chris", remaining_usd="100.00")
+        idle = self.worker("busy", idle=False)
+        self.assertEqual(idle.step(), "ACTIVE")
+        post = a.client.post
+        def race(path, body, **kwargs):
+            if path == "/leases/claim":
+                self.assertEqual(c.step(), "NO_WORK")
+                self.assertEqual(c2.step(), "NO_WORK")
+            return post(path, body, **kwargs)
+        a.client.post = race
+        self.assertEqual(a.step(), "QUEUED")
+        a.client.post = post
+        self.assertEqual(a.step(), "NO_WORK")
+        self.assertEqual(b.step(), "WAITING")
+        self.app.tick()
+        self.assertEqual(b.step(), "WAITING")
+        while self.app.tick():
+            pass
+        report = self.state()["reports"][0]
+        self.assertEqual((report["starting_usd"], report["spent_usd"], report["usage_percent"]),
+                         ("123.00", "3.50", 2.85))
+        self.assertEqual(report["mr_count"], 1)
+
     def test_unsafe_candidate_cannot_reach_gitlab(self):
         w = self.worker()
         self.select(scenario="unsafe")
@@ -681,6 +742,9 @@ class CentralTests(unittest.TestCase):
         self.assertEqual(len(updated),1)
         self.assertEqual(updated[0]["iid"],mr["iid"])
         self.assertNotEqual(updated[0]["head_sha"],mr["head_sha"])
+        reports = self.state()["reports"]
+        self.assertEqual(sum(r["updated_mrs"] for r in reports), 1)
+        self.assertEqual(sum(r["mr_count"] for r in reports), 1)
         with self.assertRaises(Problem):
             self.start(action="review",**req)
         self.assertIsNone(self.state()["reports"][0]["usage_percent"])
