@@ -258,7 +258,41 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(phase.sequence, 2)
 
 
+@dataclass
+class SourceBranch:
+    """Synthetic GitLab boundary. One method call models one server-side action."""
+
+    head: str
+    protection: str
+
+    def external_write(self, head):
+        if self.protection != "exclusive":
+            self.head = head
+
+    def create_mr(self, expected):
+        if self.protection not in ("exclusive", "conditional"):
+            return None
+        if self.head != expected:
+            return None
+        return self.head
+
+
 class PublicationTests(unittest.TestCase):
+    def test_source_changes_after_bot_read_before_mr_creation(self):
+        approved = from_spec(Candidate).candidate_sha
+        for mode in ("exclusive", "conditional", "unknown"):
+            for update in ("external", "delete-and-recreate", "unchanged"):
+                with self.subTest(mode=mode, update=update):
+                    branch = SourceBranch(approved, mode)
+                    checked = branch.head
+                    if update == "delete-and-recreate":
+                        branch.external_write("")
+                    if update != "unchanged":
+                        branch.external_write("unverified")
+                    created = branch.create_mr(checked)
+                    safe = mode == "exclusive" or (mode == "conditional" and update == "unchanged")
+                    self.assertEqual(created, approved if safe else None)
+
     def test_unsafe_or_unknown_downstream_blocks_each_write(self):
         current = from_spec(Candidate)
         pub = Publication(current)
