@@ -78,7 +78,7 @@ class Service(Context, Management, Workflow, Dispatch, Views):
         if len(parts) == 2 and parts[0] == "merge-requests":
             return must(self.db["mrs"], parts[1])
         if len(parts) == 2 and parts[0] == "controls":
-            return must(self.db["stops"], parts[1])
+            return self.stop_view(must(self.db["stops"], parts[1]))
         raise Problem("NOT_FOUND", "找不到資源", 404)
 
     def admin_route(self, method, path, query, data, actor, catalog):

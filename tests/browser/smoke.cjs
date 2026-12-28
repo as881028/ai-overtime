@@ -162,6 +162,7 @@ async function smoke() {
     await dialog.locator("textarea").fill("測試暫停");
     await submit("確認暫停新派工");
     await visible("測試暫停");
+    await visible("已要求 1 · 已確認 0 · 未回應 1");
     assert.equal(await button("啟動全部").isDisabled(), true);
     await click("解除限制");
     await dialog.locator("textarea").fill("恢復測試");
@@ -247,6 +248,17 @@ async function smoke() {
     await button("確認重開修復").waitFor();
     await close();
     console.log("PASS exhausted modules skip new jobs and retain explicit repair controls");
+
+    await nav("系統總覽");
+    await click("全域急停");
+    await dialog.locator("textarea").fill("確認原裝置已回應");
+    await submit("確認全域急停");
+    await text("已要求 1 · 已確認 1 · 未回應 0").first().waitFor({timeout:15000});
+    await nav("工作機");
+    await click("browser-worker");
+    await dialog.getByText(/stop-.*已回應/).waitFor();
+    await close();
+    console.log("PASS worker stop acknowledged on a subsequent heartbeat");
 
     await nav("系統總覽");
     await click("月報");

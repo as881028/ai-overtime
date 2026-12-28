@@ -1142,6 +1142,124 @@ class CentralTests(unittest.TestCase):
             for name in ("attempts", "jobs", "calls", "receipts", "limits"):
                 self.assertFalse(tx[name].values())
 
+    def double_loss(self, revoke):
+        from overtime.client import RequestError
+        self.select()
+        w = self.worker(gateway="timeout")
+        jid = self.start()
+        post = w.client.post
+        lost = []
+        def disconnect(route, body, **opts):
+            result = post(route, body, **opts)
+            if route.endswith("/outcome") and body["state"] not in lost:
+                lost.append(body["state"])
+                raise RequestError("OFFLINE")
+            return result
+        w.client.post = disconnect
+        self.assertEqual(w.step(), "OFFLINE")
+        self.api("/controls", dict(scope="job", action="cancel", target_id=jid))
+        self.select(selected=False)
+        if revoke:
+            self.assertEqual(w.revoke(), "REVOKED")
+        with self.assertRaisesRegex(RequestError, "OFFLINE"):
+            w.reconcile()
+        self.assertEqual(lost, ["unknown", "ended"])
+        self.assertFalse(self.state()["operations"])
+        self.assertEqual(self.api("/jobs/"+jid)["job"]["amount_usd"], "1.00")
+        return w
+
+    def test_lost_unknown_and_final_replies_do_not_replay_stale_status(self):
+        w = self.double_loss(False)
+        self.now += timedelta(days=2)
+        self.app.tick()
+        self.assertEqual(w.step(), "OUTCOME_UNKNOWN")
+        self.assertEqual(w.reconcile(), "RECONCILED")
+        self.assertEqual(w.step(), "IDLE")
+        self.assertEqual(w.reconcile(), "NO_PENDING_CALL")
+        with self.app.store.transaction() as tx:
+            self.assertEqual(len(tx["receipts"].values()), 1)
+            self.assertEqual(len(tx["calls"].values()), 1)
+            self.assertEqual(tx["limits"].values()[0]["used"], "1.00")
+
+    def test_revoked_double_loss_recovers_after_receipt_expiry(self):
+        w = self.double_loss(True)
+        self.now += timedelta(days=181)
+        self.app.tick()
+        self.assertEqual(w.reconcile(), "RECONCILED")
+        self.assertEqual(w.reconcile(), "NO_PENDING_CALL")
+        self.assertEqual(w.step(), "REVOKED")
+        self.assertFalse(w.client.token)
+        self.assertFalse(w.status().get("reconciliation_pending"))
+        with self.app.store.transaction() as tx:
+            for name in ("calls", "receipts", "jobs", "attempts", "limits"):
+                self.assertFalse(tx[name].values())
+
+    def test_repo_stop_requires_explicit_ack_even_when_heartbeat_reply_is_lost(self):
+        from overtime.client import RequestError
+        self.select()
+        w = self.worker()
+        self.worker("other")
+        self.start()
+        stop, replies = {}, []
+        post = w.client.post
+        def disconnect(route, body, **opts):
+            result = post(route, body, **opts)
+            if route == "/workers/heartbeat" and body["reason"] == "RUNNING":
+                replies.append(result[1])
+                raise RequestError("OFFLINE")
+            return result
+        def stop_during_session(task, root, poll):
+            stop.update(self.api("/controls", dict(scope="repo", target_id="search-api", action="stop")))
+            self.now += timedelta(seconds=31)
+            poll()
+            self.fail("session continued through lost heartbeat")
+        w.client.post = disconnect
+        w.clock = lambda: self.now.timestamp()
+        w.runner = stop_during_session
+        self.assertEqual(w.step(), "OFFLINE")
+        self.assertEqual(self.state()["stops"][0]["total"], 1)
+        self.assertTrue(replies[0]["stop"])
+        self.assertEqual(replies[0]["stop_requests"], [stop["stop_id"]])
+        self.assertEqual(self.state()["stops"][0]["confirmed"], 0)
+        w.client.post = post
+        self.assertEqual(w.step(), "STOPPED")
+        self.assertEqual(self.state()["stops"][0]["confirmed"], 0)
+        w = Worker(w.root, client=InProcess(self.app))
+        self.assertEqual(w.step(), "IDLE")
+        self.assertEqual(self.state()["stops"][0]["confirmed"], 1)
+        self.assertEqual(self.api("/controls/"+stop["stop_id"])["confirmed"], 1)
+        self.select("reports")
+        self.start(repo_id="reports")
+        self.assertEqual(w.step(), "QUEUED")
+        self.assertEqual(w.client.claims[-1]["repo_id"], "reports")
+
+    def test_stop_ack_tracks_affected_workers_and_exact_control_event(self):
+        w = self.worker()
+        other = self.worker("other")
+        command = dict(action="stop", scope="global", target_id="*")
+        first = self.api("/controls", command)
+        self.assertEqual(w.step(), "STOPPED")
+        stop = self.state()["stops"][0]
+        self.assertEqual((stop["total"], stop["confirmed"]), (2, 0))
+        second = self.api("/controls", command)
+        self.assertNotEqual(first["stop_id"], second["stop_id"])
+        self.assertEqual(w.step(), "STOPPED")  # old receipt cannot confirm a new stop
+        self.assertEqual(self.state()["stops"][0]["confirmed"], 0)
+        self.assertEqual(w.step(), "STOPPED")
+        self.assertEqual(w.step(), "STOPPED")
+        self.assertEqual(self.state()["stops"][0]["confirmed"], 1)
+        self.assertEqual(other.step(), "STOPPED")
+        self.assertEqual(other.step(), "STOPPED")
+        self.assertEqual(self.state()["stops"][0]["confirmed"], 2)
+        self.api("/controls", dict(command, action="resume", generation=self.state()["generation"],
+                 expected_stop_id=second["stop_id"], expected_control_version=second["control_version"]))
+        self.api("/controls", dict(action="stop", scope="worker", target_id=w.state["worker_id"]))
+        self.assertEqual(other.step(), "IDLE")
+        self.assertEqual(w.step(), "STOPPED")
+        self.assertEqual(w.step(), "STOPPED")
+        stop = self.state()["stops"][0]
+        self.assertEqual((stop["total"], stop["confirmed"]), (1, 1))
+
     def test_unsafe_candidate_cannot_reach_gitlab(self):
         w = self.worker()
         self.select(scenario="unsafe")

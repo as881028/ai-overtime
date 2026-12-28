@@ -30,28 +30,46 @@ class Dispatch:
             worker_id=wid, name=field(data.get("name"), 60), subject=grant["subject"],
             version=identifier(data["version"]), registered_at=self.ts, last_seen_at=self.ts,
             sequence=0, idle=False, ready=False, revoked=False, pause_id=None, reason="IDLE",
-            snapshot_id=None, seen_version=0, control_version=0)
+            snapshot_id=None, control_version=0)
         self.event("裝置已註冊 " + wid)
         return 201, dict(worker_id=wid, device_token=token, subject=grant["subject"])
+
+    def pending_stops(self, w):
+        wid = w["worker_id"]
+        return [s for s in self.db["stops"].values()
+                if wid in s["affected"] and wid not in s.get("acknowledged", [])]
 
     def heartbeat(self, w, data):
         reason = data.get("reason", "IDLE")
         if reason not in HEALTH:
             reason = "ERROR"
         update = data.get("update_status")
+        acks = data.get("stop_acks", [])
+        require(isinstance(acks, list) and all(isinstance(sid, str) for sid in acks), "停止回執格式錯誤")
+        pending = self.pending_stops(w)
+        if acks and not data.get("attempt_id") and reason != "RUNNING":
+            for s in pending:
+                if s["stop_id"] in acks:
+                    s.setdefault("acknowledged", []).append(w["worker_id"])
+            pending = self.pending_stops(w)
         w.update(last_seen_at=self.ts, version=identifier(data["version"]),
                  idle=boolean(data["idle"]), ready=boolean(data["ready"]), reason=reason,
-                 seen_version=self.meta["control_version"],
                  update_status=update if update in ("CURRENT", "VERIFIED", "REJECTED") else "FAILED")
         active = next((j for j in self.active_jobs() if j.get("worker_id") == w["worker_id"]), None)
-        stop = bool(w["pause_id"] or self.stopped(active, w))
+        stale = reason == "RUNNING" and (not active or
+                data.get("attempt_id", active["attempt_id"]) != active["attempt_id"])
+        stop = bool(stale or w["pause_id"] or self.stopped(active, w)
+                    or any(s["action"] == "stop" for s in pending))
+        if stop:
+            w["ready"] = False
         if not w["idle"] or not w["ready"] or stop:
             w["snapshot_id"] = None
-            if active and (not w["idle"] or reason not in ("PREPARING", "RUNNING", "READY") or stop):
+            if active and not stale and (not w["idle"] or reason not in ("PREPARING", "RUNNING", "READY") or stop):
                 self.interrupted(active, self.db["attempts"][active["attempt_id"]], reason)
         prepare = not stop and bool(w["idle"] and self.eligible_jobs(w))
         return 200, dict(worker_id=w["worker_id"], server_time=self.ts, prepare=prepare,
-                         stop=stop, reason=reason, period_id=self.period, near_usd=self.settings["near_usd"],
+                         stop=stop, stop_requests=[s["stop_id"] for s in pending],
+                         reason=reason, period_id=self.period, near_usd=self.settings["near_usd"],
                          generation=self.meta["generation"], control_version=w["control_version"],
                          stop_id=w["pause_id"], heartbeat_seconds=30, update=self.settings["worker_version"])
 
@@ -135,7 +153,8 @@ class Dispatch:
 
     def eligible_jobs(self, w):
         if (w["pause_id"] or w["revoked"] or not self.recent(w) or
-                self.stopped(worker=w, new=True)):
+                self.stopped(worker=w, new=True) or
+                any(s["action"] == "stop" for s in self.pending_stops(w))):
             return []
         subject = w["subject"]
         busy = set()

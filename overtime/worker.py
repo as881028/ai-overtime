@@ -390,6 +390,8 @@ class Worker:
             version=version or self.version, ready=reason in ("READY", "RUNNING"),
             idle=reason not in ("ACTIVE", "NO_DESKTOP"), reason=reason,
             update_status=update_status or self.state.get("update_status", "CURRENT"),
+            stop_acks=self.state.get("stop_acks", []) if not self.task else [],
+            attempt_id=self.task["attempt_id"] if self.task else None,
         ))
         # Count the full round trip against a short-lived authorization.
         self.anchor = timestamp(hb["server_time"]) - sent
@@ -398,6 +400,12 @@ class Worker:
         self.interval = max(1, min(30, int(hb.get("heartbeat_seconds", 30))))
         self.next_heartbeat = self.now() + self.interval
         self.hb = hb
+        # Only a subsequent idle heartbeat can acknowledge a stop. If a child
+        # was running, the session lock is held until it has terminated.
+        requests = hb.get("stop_requests", [])
+        if requests != self.state.get("stop_acks", []):
+            self.state["stop_acks"] = requests
+            self._save()
         if getattr(self, "on_startup", None):
             self.on_startup(hb)
         return hb
@@ -487,21 +495,24 @@ class Worker:
         if reply["state"] in ("ended", "unsent"):
             self.ledger.confirm(pending["call_id"])
 
-    def _report_outcome(self):
+    def _report_outcome(self, *, initial=False):
         pending = self.state.get("outcome")
         if pending:
-            self._deliver(pending)
+            # An unknown status is an advisory, never a receipt. Replaying it
+            # could contradict a final settlement whose response was lost.
+            final = pending["data"]["state"] in ("ended", "unsent")
+            if initial or final:
+                self._deliver(pending)
             self.state.pop("outcome")
-            if pending["data"]["state"] in ("ended", "unsent"):
+            if final:
                 self.state.pop("unknown", None)
             self._save()
 
     def _settle(self, record):
         receipt = record.get("outcome")
-        if receipt:
+        if receipt and receipt["data"]["state"] in ("ended", "unsent"):
             self._deliver(receipt)
-            if receipt["data"]["state"] in ("ended", "unsent"):
-                return True
+            return True
         pending = record["unknown"]
         call_id = pending["call_id"]
         path = "/calls/" + call_id
@@ -622,7 +633,7 @@ class Worker:
             self.state["outcome"] = dict(call_id=call_id, data={**binding, **outcome},
                                          key=uuid.uuid4().hex)
             self._save()
-            self._report_outcome()
+            self._report_outcome(initial=True)
         if outcome["state"] != "ended":
             raise RequestError("OUTCOME_UNKNOWN")
 

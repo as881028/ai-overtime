@@ -120,16 +120,17 @@ class Views:
                 unknown_count=unknown, expired=not details))
         return sorted(reports, key=lambda x:x["started_at"], reverse=True)
 
+    @staticmethod
+    def stop_view(s):
+        return dict(s, total=len(s["affected"]), confirmed=len(s.get("acknowledged", [])))
+
     def state(self, actor):
         workers = self.workers()
         recent = {}
         for w in workers:
             if w["quota_valid"] and w["remaining_usd"] is not None:
                 recent[w["subject"]] = min(Decimal(w["remaining_usd"]), recent.get(w["subject"], Decimal(500)))
-        stops = []
-        for s in self.db["stops"].values():
-            confirmed = sum(self.db["workers"][wid]["seen_version"] >= s["version"] for wid in s["affected"])
-            stops.append(dict(**s, total=len(s["affected"]), confirmed=confirmed))
+        stops = [self.stop_view(s) for s in self.db["stops"].values()]
         ops = [omit(op, "task") for op in self.db["operations"].values()
                if op["state"] in ("unknown", "blocked")]
         ops += [dict(id=c["call_id"], state=c["state"], action="CALL", job_id=c["job_id"],

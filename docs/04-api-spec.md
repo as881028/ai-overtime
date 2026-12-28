@@ -15,7 +15,7 @@ Worker 領工後的操作帶入 `attempt_id`、`generation`、`epoch`、`run_id`
 | 方法與路徑 | 輸入與處理 | 成功結果 |
 |---|---|---|
 | POST /workers/register | 一次性註冊碼、裝置識別、版本、能力。中央核對簽發世代、期限、綁定範圍與未使用狀態，原子消耗註冊碼 | 201，Worker ID、綁定與可撤銷裝置授權 |
-| POST /workers/heartbeat | 版本、閒置、可用資源、授權狀態、目前工作 | 200，停止旗標、政策版本、是否進入派工準備 |
+| POST /workers/heartbeat | 版本、閒置、可用資源、授權狀態、目前 attempt_id 及已處理的停止事件 stop_acks | 200，停止旗標、待處理事件 stop_requests、政策版本、是否進入派工準備 |
 | POST /quota-snapshots | 本機查詢結果、時間、週期及狀態。Mock 另附單筆最低費用 minimum_usd，餘額不足者不列入配對或起始額度。失敗時餘額為 null | 200，snapshot_id、接收時間、有效期限、讀值是否有效（valid）與可否配對（eligible）。有效的零餘額可交付已結算成果，不再核可付費。不傳 CLI 原始輸出 |
 | POST /leases/claim | Worker 狀態、有效快照 ID，長輪詢 | 200，唯一執行權與規格。無工作回 204 |
 | POST /leases/{attempt_id}/renew | epoch、進度、快照 ID、階段 | 200，新期限或停止指示。失敗不得自行延長 |
@@ -27,6 +27,8 @@ Worker 領工後的操作帶入 `attempt_id`、`generation`、`epoch`、`run_id`
 | POST /attempts/{attempt_id}/checkpoints | sequence、基準版本、階段、檔案清單與摘要 | 201，完整性檢查成功才回 checkpoint_id |
 | POST /attempts/{attempt_id}/result | 結果類型、證據參照、必要時附檢查點與成果摘要。驗證綁定 revision_id 與全新 session_id | 202，已收件，等待後續檢查。不能直接視為驗收通過 |
 | POST /workers/self/pause、POST /workers/self/resume、POST /workers/self/revoke | 僅自己的裝置。停用時關閉模型請求，撤銷後需重新註冊 | 200，生效狀態及原因 |
+
+中央依停止事件保存受影響的裝置，包含已釋放執行權的原機。Worker 處理完停止要求後，透過後續未執行工作的心跳帶回同一個 `stop_id`。只在中央收到相符的回執時列入已確認，重送不重複計數。回覆遺失或裝置離線時維持未回應。解除單一專案的執行權後，該機確認已停才可領取其他專案。
 
 ### 合成範例
 

@@ -3,7 +3,7 @@ from datetime import timedelta
 import secrets
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from .core import (FINAL, SCENARIOS, STEPS, Problem, billing, boolean, deadline, digest,
+from .core import (FINAL, SCENARIOS, STEPS, UNRESOLVED, Problem, billing, boolean, deadline, digest,
                    field, identifier, iso, money, must, number, require, schedule, time_of, uid, usd)
 
 
@@ -146,24 +146,28 @@ class Management:
             self.db["stops"][sid] = None
         else:
             require(action != "pause" or scope == "global")
+            affected = {w["worker_id"] for w in self.db["workers"].values()
+                        if not w["revoked"] and (scope == "global" or
+                        (scope == "worker" and w["worker_id"] == target))}
             for sid, old in self.db["stops"].items():
                 if (old["scope"], old["target_id"], old["action"]) == (scope,target,action):
+                    affected.update(set(old["affected"]) - set(old.get("acknowledged", [])))
                     self.db["stops"][sid] = None
             sid = uid("stop")
             stop = dict(scope=scope, action=action, target_id=target, stop_id=sid,
                         reason=reason, created_at=self.ts, version=self.meta["control_version"]+1,
-                        affected=[])
+                        affected=[], acknowledged=[])
             self.db["stops"][sid] = stop
             if action == "stop":
-                for w in self.db["workers"].values():
-                    if scope == "global" or (scope == "worker" and w["worker_id"] == target):
-                        w.update(ready=False, snapshot_id=None)
+                if scope in ("repo", "job"):
+                    for call in self.db["calls"].values():
+                        if call["state"] in UNRESOLVED and call[scope+"_id"] == target:
+                            affected.add(self.call_binding(call)["worker_id"])
                 for j in self.active_jobs():
                     if scope != "global" and j.get(scope+"_id") != target:
                         continue
                     if j.get("worker_id"):
-                        stop["affected"].append(j["worker_id"])
-                        self.db["workers"][j["worker_id"]].update(ready=False, snapshot_id=None)
+                        affected.add(j["worker_id"])
                     if j.get("attempt_id"):
                         self.interrupted(j, self.db["attempts"][j["attempt_id"]], "STOPPED")
                     op = self.db["operations"].get(j.get("operation_id"))
@@ -173,6 +177,9 @@ class Management:
                         # operation and require a new CI batch before publication.
                         self.current_change(j)["validation_id"] = uid("ci")
                         self.operation(j, "CI")
+                for wid in affected:
+                    self.db["workers"][wid].update(ready=False, snapshot_id=None)
+            stop["affected"] = sorted(affected)
         self.meta["control_version"] += 1
         self.event(f"{scope} {target} · {action}", actor=actor)
         return 200, dict(control_version=self.meta["control_version"],
