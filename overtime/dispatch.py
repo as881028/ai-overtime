@@ -311,16 +311,20 @@ class Dispatch:
         a["call_id"] = key
         return 201, dict(authorized=True, send_before=until, state="inflight")
 
+    def call_binding(self, call):
+        # A settlement may outlive its job. The retained binding grants no lease.
+        return call.get("settlement_binding") or must(self.db["attempts"], call["attempt_id"])
+
     def unsent(self, w, call_id, data):
         """Record a local non-send even if the permit request has not reached us."""
         key = identifier(call_id)
+        prior = self.db["calls"].get(key)
+        if prior:
+            require(prior["attempt_id"] == data.get("attempt_id"), "呼叫編號不符")
+            return self.outcome(w, key, dict(data, state="unsent"))
         a = must(self.db["attempts"], data["attempt_id"])
         self.binding(w, a, data)
         require(a["call_id"] in (None, key), "呼叫不屬於此輪執行")
-        prior = self.db["calls"].get(key)
-        if prior:
-            require(prior["attempt_id"] == a["attempt_id"], "呼叫編號不符")
-            return self.outcome(w, key, dict(data, state="unsent"))
         j = self.db["jobs"][a["job_id"]]
         a["call_id"] = key
         self.db["calls"][key] = dict(call_id=key, attempt_id=a["attempt_id"],
@@ -331,7 +335,7 @@ class Dispatch:
 
     def outcome(self, w, call_id, data):
         call = must(self.db["calls"], call_id)
-        a = self.db["attempts"][call["attempt_id"]]
+        a = self.call_binding(call)
         self.binding(w, a, data)
         state = data["state"]
         require(state in ("ended", "unsent", "unknown"), "推論狀態錯誤")

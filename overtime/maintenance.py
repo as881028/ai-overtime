@@ -3,6 +3,7 @@ from datetime import timedelta
 from zoneinfo import ZoneInfo
 
 from .core import FINAL, UNRESOLVED, iso, time_of
+from .dispatch import BINDING
 
 
 def prune(ctx):
@@ -39,6 +40,10 @@ def prune(ctx):
             db["checkpoints"][key] = None
     for key, a in db["attempts"].items():
         if closed.get(a["job_id"],ctx.ts) <= day180:
+            call = db["calls"].get(a.get("call_id"))
+            if call and call["attempt_id"] == key and call["state"] not in UNRESOLVED:
+                # Keep only the origin check until the late receipt itself expires.
+                call["settlement_binding"] = {k: a[k] for k in ("worker_id", *BINDING)}
             db["attempts"][key] = None
     for key, end in closed.items():
         j = db["jobs"][key]

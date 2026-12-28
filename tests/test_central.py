@@ -947,6 +947,83 @@ class CentralTests(unittest.TestCase):
         self.assertNotEqual(self.state()["mrs"][0]["head_sha"], mr["head_sha"])
         self.assertFalse(self.state()["archived_repairs"])
 
+    def test_late_receipt_survives_job_purge_and_lost_confirmation(self):
+        from overtime.client import RequestError
+        w = self.worker(gateway="timeout")
+        other = self.worker("other")
+        self.select()
+        jid = self.start()
+        self.assertEqual(w.step(), "OUTCOME_UNKNOWN")
+        pending = w.state["unknown"]
+        path = "/calls/"+pending["call_id"]
+        self.api("/controls", dict(scope="job", action="cancel", target_id=jid))
+        self.select(selected=False)
+        self.now += timedelta(days=181)
+        self.app.tick()
+        post = w.client.post
+        sent = {}
+
+        def lose_response(route, body, **kwargs):
+            post(route, body, **kwargs)
+            sent.update(body)
+            raise RequestError("DISCONNECTED")
+
+        w.client.post = lose_response
+        with self.assertRaisesRegex(RequestError, "DISCONNECTED"):
+            w.reconcile()
+        w.client.post = post
+        self.assertEqual(w.client.get(path)[1]["state"], "ended")
+        self.now += timedelta(days=1)
+        self.app.tick()
+        self.sign_in()
+        self.assertFalse(self.state()["jobs"])
+        with self.app.store.transaction() as tx:
+            self.assertFalse(tx["attempts"].values())
+        self.assertEqual(w.reconcile(), "RECONCILED")
+        self.assertEqual(w.step(), "IDLE")
+        with self.assertRaisesRegex(RequestError, "FORBIDDEN"):
+            other.client.get(path)
+        with self.assertRaisesRegex(RequestError, "STALE_LEASE"):
+            other.client.post(path+"/outcome", sent)
+        with self.assertRaisesRegex(RequestError, "STALE_LEASE"):
+            post(path+"/outcome", dict(sent, epoch=sent["epoch"]+1))
+        self.assertEqual(post(path+"/outcome", sent)[1]["state"], "ended")
+        with self.assertRaises(RequestError):
+            post(path+"/unsent", dict(pending["binding"], attempt_id=pending["attempt_id"]))
+        with self.app.store.transaction() as tx:
+            self.assertEqual(len(tx["receipts"].values()), 1)
+            self.assertEqual(tx["limits"].values()[0]["used"], "1.00")
+        self.now += timedelta(days=179)
+        self.app.tick()
+        with self.assertRaisesRegex(RequestError, "NOT_FOUND"):
+            w.client.get(path)
+        with self.app.store.transaction() as tx:
+            for name in ("calls", "receipts", "limits"):
+                self.assertFalse(tx[name].values())
+
+    def test_revoked_device_can_reconfirm_late_unsent_proof_after_cleanup(self):
+        self.select()
+        jid = self.start()
+        w = self.worker()
+        task = self.claim(w, self.snapshot(w))[1]
+        call_id = key()
+        permit = "/attempts/"+task["attempt_id"]+"/calls"
+        w.client.post(permit, dict(task, call_id=call_id, max_cost_usd="1.00"))
+        w.client.post("/workers/self/revoke", {})
+        self.api("/controls", dict(scope="job", action="cancel", target_id=jid))
+        self.select(selected=False)
+        path = "/calls/"+call_id
+        self.now += timedelta(days=181)
+        self.app.tick()
+        self.assertEqual(w.client.post(path+"/unsent", task)[1]["state"], "unsent")
+        self.now += timedelta(days=1)
+        self.app.tick()
+        self.assertEqual(w.client.post(path+"/unsent", task)[1]["state"], "unsent")
+        self.assertEqual(w.client.get(path)[1], dict(state="unsent", authorized=False))
+        with self.app.store.transaction() as tx:
+            for name in ("attempts", "jobs", "receipts", "limits"):
+                self.assertFalse(tx[name].values())
+
     def test_unsafe_candidate_cannot_reach_gitlab(self):
         w = self.worker()
         self.select(scenario="unsafe")

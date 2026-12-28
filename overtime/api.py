@@ -21,7 +21,7 @@ class Service(Context, Management, Workflow, Dispatch, Views):
     def worker_route(self, method, path, data, w):
         if method == "GET" and re.fullmatch("/calls/[^/]+", path):
             call = must(self.db["calls"], path.split("/")[-1])
-            require(self.db["attempts"][call["attempt_id"]]["worker_id"] == w["worker_id"],
+            require(self.call_binding(call)["worker_id"] == w["worker_id"],
                     "無權查詢", "FORBIDDEN", 403)
             return 200, dict(state=call["state"], authorized=False)
         require(method == "POST", "無權操作", "FORBIDDEN", 403)
