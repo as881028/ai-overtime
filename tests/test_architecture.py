@@ -1,6 +1,7 @@
 """Offline contract examples. Each model transition represents one atomic decision."""
 
 from dataclasses import dataclass, replace
+from decimal import Decimal
 from itertools import permutations
 import json
 from pathlib import Path
@@ -51,8 +52,8 @@ class Phase:
     def active(self, owner):
         return self.open and not self.stop and self.owner == owner
 
-    def authorize(self, owner, call_id):
-        if not self.active(owner) or self.pending or call_id in self.seen:
+    def authorize(self, owner, call_id, *, trusted_client=True):
+        if not trusted_client or not self.active(owner) or self.pending or call_id in self.seen:
             return False
         self.seen.add(call_id)
         self.pending = call_id
@@ -92,8 +93,8 @@ class Publication:
         self.receipts = set()
         self.iid = None
 
-    def claim(self, action, verified, ci_passed):
-        if self.pending or not (self.current == verified == ci_passed):
+    def claim(self, action, verified, ci_passed, *, isolated=True):
+        if isolated is not True or self.pending or not (self.current == verified == ci_passed):
             return False
         key = (self.current.revision_id, action)
         if key in self.receipts:
@@ -116,7 +117,102 @@ class Publication:
         return True
 
 
+@dataclass(frozen=True)
+class Window:
+    cycle_id: str
+    period: str
+    payer: str
+    deadline: int
+    worker: str
+
+    def allows(self, now, worker, payer, period, snapshot, expires, lease, auth, idle=True):
+        # A snapshot is bound to the same worker/account/period as the request.
+        subject = (worker, payer, period)
+        return (subject == (self.worker, self.payer, self.period)
+                and snapshot == subject and idle
+                and now < min(self.deadline, expires, lease, auth))
+
+
+class WindowTests(unittest.TestCase):
+    def test_new_week_needs_new_assignment_and_snapshot(self):
+        first = Window("fri-a", "week1", "person1", 80, "host1")
+        later = Window("fri-b", "week2", "person2", 200, "host2")
+        old = ("host1", "person1", "week1")
+        fresh = ("host2", "person2", "week2")
+        self.assertTrue(first.allows(79, *old, old, 150, 150, 150))
+        self.assertFalse(first.allows(80, *old, old, 150, 150, 150))
+        self.assertFalse(first.allows(81, *fresh, fresh, 150, 150, 150))
+        self.assertFalse(later.allows(81, *fresh, old, 150, 150, 150))
+        self.assertTrue(later.allows(81, *fresh, fresh, 150, 150, 150))
+
+    def test_review_never_falls_back_to_a_colleague(self):
+        review = Window("manual", "week1", "me", 100, "mine")
+        owner = ("mine", "me", "week1")
+        other = ("theirs", "colleague", "week1")
+        self.assertFalse(review.allows(50, *other, other, 90, 90, 90))
+        self.assertFalse(review.allows(50, *owner, owner, 90, 90, 90, idle=False))
+        for bounds in [(50, 90, 90), (90, 50, 90), (90, 90, 50)]:
+            self.assertFalse(review.allows(50, *owner, owner, *bounds))
+        self.assertTrue(review.allows(50, *owner, owner, 90, 90, 90))
+
+
+    def test_resumed_job_reports_by_execution_cycle(self):
+        # One job, charged in different cycles. The first receipt arrives late and twice.
+        attempts = {"a": Window("fri-a", "w1", "p1", 80, "host1"),
+                    "b": Window("fri-b", "w2", "p2", 180, "host2")}
+        receipts = [("r2", "b", "70"), ("r1", "a", "60"), ("r1", "a", "60")]
+        totals = {}
+        seen = set()
+        for receipt, attempt, amount in receipts:
+            if receipt not in seen:
+                cycle = attempts[attempt].cycle_id
+                totals[cycle] = totals.get(cycle, 0) + Decimal(amount)
+                seen.add(receipt)
+        self.assertEqual(totals, {"fri-a": 60, "fri-b": 70})
+        self.assertEqual(sum(totals.values()), 130)
+
+
+class RecoveryTests(unittest.TestCase):
+    def test_restore_invalidates_unused_and_previously_consumed_codes(self):
+        codes = {"unused": "old", "used-after-backup": "old", "new": "restored"}
+
+        def register(code):
+            if codes.get(code) != "restored":
+                return False
+            del codes[code]
+            return True
+
+        self.assertFalse(register("unused"))
+        self.assertFalse(register("used-after-backup"))
+        self.assertTrue(register("new"))
+        self.assertFalse(register("new"))
+
+    def test_repair_limit_is_per_issue_across_jobs(self):
+        # Same issue under different job IDs, including a repeated delivery.
+        chains = {"issue": set(), "independent": set()}
+
+        def grant(issue, round_id):
+            rounds = chains.get(issue)
+            if rounds is None or len(rounds) >= 3 or round_id in rounds:
+                return False
+            rounds.add(round_id)
+            return True
+
+        self.assertTrue(grant("issue", "r1"))
+        self.assertFalse(grant("issue", "r1"))
+        self.assertTrue(grant("issue", "r2"))
+        self.assertTrue(grant("issue", "r3"))
+        self.assertFalse(grant("issue", "new-job"))
+        self.assertFalse(grant("unreconciled", "after-restore"))
+        self.assertTrue(grant("independent", "r1"))
+
+
 class ExecutionTests(unittest.TestCase):
+    def test_build_is_not_an_authorized_model_client(self):
+        phase = Phase()
+        self.assertFalse(phase.authorize(phase.owner, "build", trusted_client=False))
+        self.assertTrue(phase.authorize(phase.owner, "agent", trusted_client=True))
+
     def test_stop_and_duplicate_permits_in_every_order(self):
         for trace in permutations(["first", "retry", "stop"]):
             with self.subTest(trace=trace):
@@ -163,6 +259,15 @@ class ExecutionTests(unittest.TestCase):
 
 
 class PublicationTests(unittest.TestCase):
+    def test_unsafe_or_unknown_downstream_blocks_each_write(self):
+        current = from_spec(Candidate)
+        pub = Publication(current)
+        self.assertFalse(pub.claim("push", current, current, isolated=False))
+        self.assertTrue(pub.claim("push", current, current, isolated=True))
+        self.assertTrue(pub.reconcile((current.revision_id, "push")))
+        self.assertFalse(pub.claim("create", current, current, isolated=None))
+        self.assertIsNone(pub.iid)
+
     def test_each_evidence_field_must_match_both_reports(self):
         current = from_spec(Candidate)
         pub = Publication(current)

@@ -14,7 +14,7 @@ Worker 領工後的操作帶入 `attempt_id`、`generation`、`epoch`、`run_id`
 
 | 方法與路徑 | 輸入與處理 | 成功結果 |
 |---|---|---|
-| POST /workers/register | 一次性註冊碼、裝置識別、版本、能力。原子消耗註冊碼 | 201，Worker ID、綁定與可撤銷裝置授權 |
+| POST /workers/register | 一次性註冊碼、裝置識別、版本、能力。中央核對簽發世代、期限、綁定範圍與未使用狀態，原子消耗註冊碼 | 201，Worker ID、綁定與可撤銷裝置授權 |
 | POST /workers/heartbeat | 版本、閒置、可用資源、授權狀態、目前工作 | 200，停止旗標、政策版本、是否進入派工準備 |
 | POST /quota-snapshots | 本機查詢結果、時間、週期及狀態。失敗時餘額為 null | 200，snapshot_id、接收時間、有效期限與可否配對。不上傳 CLI 原始輸出 |
 | POST /leases/claim | Worker 狀態、有效快照 ID，長輪詢 | 200，唯一執行權與規格。無工作回 204 |
@@ -48,6 +48,9 @@ Worker 領工後的操作帶入 `attempt_id`、`generation`、`epoch`、`run_id`
 ```json
 {
   "job_id": "job-52",
+  "cycle_id": "cycle-2",
+  "worker_id": "w-07",
+  "pool_id": "sample-pool",
   "attempt_id": "attempt-02",
   "repo_id": "repo-12",
   "generation": "restore-01",
@@ -82,6 +85,7 @@ Worker 領工後的操作帶入 `attempt_id`、`generation`、`epoch`、`run_id`
 | POST /repos/sync、GET /repos、PATCH /repos/{id} | 同步可見清單、分頁搜尋、儲存勾選和模板。更新需核對設定版本 |
 | POST /jobs、GET /jobs/{id}、GET /jobs/{id}/events | 全部、指定 Repo、指定 Worker、重跑。查狀態與去識別化事件，可依事件 ID 接續讀取 |
 | GET /operations、POST /operations/{id}/reconcile | 管理員列出未決操作，要求依可信來源重新對帳。無證據時仍為未知，不能按鈕強制成功 |
+| POST /repair-chains/{id}/reopen | 管理員核對失敗原因並提交理由和原鏈版本。原子建立關聯請求與新鏈，舊鏈保留。同一原鏈不能開出兩條新鏈，仍須正常取得派工授權 |
 | POST /controls、GET /controls/{id} | 針對全域、Repo、Worker 或工作執行暫停、急停、取消與恢復。分別回報已要求、已生效與未確認 |
 | GET /prompts、POST /prompts/{id}/versions、PATCH /prompts/{id} | 查閱、建立版本、啟停及切換生效版本 |
 | GET /merge-requests、GET /merge-requests/{id} | 統一查詢 GitLab 狀態、差異摘要、證據與網址 |

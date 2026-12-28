@@ -21,7 +21,8 @@ flowchart TB
         DPS -->|"主機記憶體"| Proxy["Local AI Proxy"]
         Worker -->|"執行權與限制"| Proxy
         Worker -->|"啟動與回收"| Box["受限容器 · OpenCode"]
-        Box -->|"限定任務的請求"| Proxy
+        Box -->|"限受控的 OpenCode 程序"| Proxy
+        Box -->|"透過受控工具執行"| Build["隔離建置與測試 · 不可呼叫代理"]
     end
     Worker <-->|"主動領工、回報與交接"| API
     Proxy <-->|"逐筆核可與費用狀態，不含模型內容"| API
