@@ -82,7 +82,8 @@ class Dispatch:
         try:
             observed = time_of(data["observed_at"])
             amount = money(data["remaining_usd"])
-            valid = valid and -2 <= (self.now - observed).total_seconds() < 75
+            minimum = money(data.get("minimum_usd", "1.00"))
+            valid = valid and minimum > 0 and -2 <= (self.now - observed).total_seconds() < 75
         except (Problem, KeyError):
             valid = False
         if not valid:
@@ -92,16 +93,18 @@ class Dispatch:
         row = dict(snapshot_id=sid, subject=w["subject"], worker_id=w["worker_id"],
                    received_at=self.ts, observed_at=iso(observed), valid_until=iso(expiry),
                    period_id=self.period, pool_id="mock", sequence=seq,
-                   remaining_usd=usd(amount) if valid else None, status="OK" if valid else "ERROR")
+                   remaining_usd=usd(amount) if valid else None, minimum_usd=usd(minimum) if valid else None,
+                   status="OK" if valid else "ERROR")
         self.db["snapshots"][sid] = row
         w.update(sequence=seq, snapshot_id=sid, last_snapshot_id=sid)
-        if valid and amount > 0 and self.balance(w) > 0:
+        eligible = valid and self.balance(w) > 0
+        if eligible:
             # The denominator includes all eligible payers, not just winners.
             # Record a person's first reading once per applicable cycle.
             for job in self.eligible_jobs(w):
                 self.starting_balance(w, job, row)
         return 200, dict(snapshot_id=sid, valid_until=row["valid_until"],
-                         valid=bool(valid), eligible=bool(valid and amount > 0), received_at=self.ts)
+                         valid=bool(valid), eligible=eligible, received_at=self.ts)
 
     def starting_balance(self, worker, job, snapshot):
         totals = self.db["cycles"][job["cycle_id"]]["balances"]
@@ -126,7 +129,8 @@ class Dispatch:
         outstanding = sum(Decimal(c["amount_usd"]) for c in self.db["calls"].values()
                           if c["subject"] == subject and c["period_id"] == self.period
                           and c["state"] == "ended" and c["ended_at"] >= s["observed_at"])
-        return max(Decimal(0), min(Decimal(500) - used, money(s["remaining_usd"]) - outstanding))
+        available = min(Decimal(500) - used, money(s["remaining_usd"]) - outstanding)
+        return available if available >= money(s.get("minimum_usd", "1.00")) else Decimal(0)
 
     def eligible_jobs(self, w):
         if (w["pause_id"] or w["revoked"] or not self.recent(w) or

@@ -207,7 +207,11 @@ async function smoke() {
     assert.equal(updatedLink, originalLink);
     await visible("歷次修改（2）");
     await close();
-    console.log("PASS revise in place, head change invalidated earlier review");
+    await nav("工作");
+    await button("詳情").last().click();
+    await dialog.getByRole("button", {name:/查看成果 !/}).first().waitFor();
+    await close();
+    console.log("PASS revise in place, head change invalidated earlier review, original job links to MR");
 
     await nav("系統總覽");
     await click("月報");

@@ -31,7 +31,8 @@ SESSION_IMAGE = "ai-overtime-session:1.0.0"
 RUNNER_INPUT = (
     "job_id", "repo_id", "attempt_id", "epoch", "run_id", "phase", "session_id",
     "base_sha", "change_id", "module", "kind", "repair_count", "scenario",
-    "enabled_steps", "profile_digest", "prompt", "revision_id", "candidate_sha", "previous_sha", "reason",
+    "enabled_steps", "profile_digest", "prompt", "revision_id", "candidate_sha", "previous_sha",
+    "previous_digest", "reason",
 )
 
 
@@ -414,19 +415,19 @@ class Worker:
             balance = self.ledger.read(subject, period, now, options)
         except (sqlite3.Error, OSError, RequestError):
             pass
+        minimum = cents(options.get("cost_usd", "1.00"))
         self.state["sequence"] += 1
         self._save()  # Persist first. A lost reply must never cause sequence reuse.
         _, snap = self.client.post("/quota-snapshots", dict(
             period_id=period, pool_id="mock", observed_at=iso(now),
             sequence=self.state["sequence"], subject=subject,
-            status="OK" if balance is not None else "ERROR",
+            status="OK" if balance is not None else "ERROR", minimum_usd=money(minimum),
             remaining_usd=money(balance) if balance is not None else None,
         ))
         # The Mock gateway has a fixed minimum per request. A positive remainder
         # below that amount must not win the next best-fit match indefinitely.
         unavailable = ("QUOTA_ERROR" if balance is None else
-                       "NO_BALANCE" if balance < cents(options.get("cost_usd", "1.00"))
-                       or balance == 0 else None)
+                       "NO_BALANCE" if not minimum or balance < minimum else None)
         if final:
             if unavailable and self.last_reason != unavailable:
                 self._heartbeat(unavailable)

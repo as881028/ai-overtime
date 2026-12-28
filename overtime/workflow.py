@@ -49,6 +49,7 @@ class Workflow:
                  enabled_steps=repo["enabled_steps"][:], config_version=repo["config_version"],
                  templates=phases, scenario=repo["scenario"], model=self.settings["model"],
                  mr_id=mr["id"] if mr else None, previous_sha=mr["head_sha"] if mr else "",
+                 previous_digest=digest(mr["patch"]) if mr else "",
                  repair_count=0, repair_chain_id=None, blocked_repairs=[], amount_usd="0.00",
                  checkpoint_id=None, deadline=cycle["deadline"], retries=0)
         if mr:
@@ -226,6 +227,7 @@ class Workflow:
                     repair_count=c["repair_count"], enabled_steps=j["enabled_steps"],
                     reason=c.get("failure") if phase == "REPAIR" else j["instruction"],
                     candidate_sha=c["candidate_sha"], previous_sha=j["previous_sha"],
+                    previous_digest=j.get("previous_digest", ""),
                     revision_id=c["revision_id"], validation_id=c.get("validation_id", ""),
                     candidate_digest=digest(c["patch"]), rules_version=1,
                     profile_digest=digest([j["config_version"], j["enabled_steps"], runner.PROFILE]),

@@ -52,7 +52,8 @@ function jobActions(job) {
 
 function jobSummary(result) {
   const {job: j, attempts = [], changes = []} = result;
-  const mrs = state.data.mrs.filter(m => m.job_id === j.job_id);
+  const linked = new Set(changes.map(c => c.change_id));
+  const mrs = state.data.mrs.filter(m => m.job_id === j.job_id || linked.has(m.id));
   return box("flow",
     box("split", stack(repo(j.repo_id), mono(j.job_id)), jobBadge(j)),
     j.reason && note(j.reason, j.state === "FAILED" ? "bad" : "info"),
@@ -212,7 +213,7 @@ export function results() {
       search: m => [m.module, m.iid, repo(m.repo_id), m.head_sha].join(" "), placeholder: "搜尋模組、IID 或版本",
       filters: [["所有專案", repoOptions(), m => m.repo_id], ["所有類別", kinds, m => m.kind],
         ["所有風險", riskNames, risk],
-        ...(Object.keys(cycles).length ? [["所有輪次", cycles, m => m.cycle_id, state.reviewCycle || ""]] : []),
+        ...(Object.keys(cycles).length ? [["所有輪次", cycles, m => m.cycle_ids, state.reviewCycle || ""]] : []),
         ["所有狀態", {pending:"待審及待核對", merged:mrStates.merged, closed:mrStates.closed},
           m => ["opened", "stale"].includes(m.state) ? "pending" : m.state, "pending"]],
       blank: empty("尚無合併請求", "通過獨立驗證與 CI 的成果會顯示在這裡。"),

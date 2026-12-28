@@ -724,6 +724,38 @@ class CentralTests(unittest.TestCase):
                          ("123.00", "3.50", 2.85))
         self.assertEqual(report["mr_count"], 1)
 
+    def test_below_minimum_snapshot_does_not_unhide_single_payer(self):
+        self.select()
+        self.now += timedelta(minutes=1)
+        self.app.tick()
+        self.assertEqual(self.worker("alice", remaining_usd="0.25").step(), "NO_BALANCE")
+        self.assertEqual(self.worker("bob", remaining_usd="10.00").step(), "QUEUED")
+        summary = self.state()
+        first = next(w for w in summary["workers"] if w["subject"] == "alice")
+        self.assertEqual(first["remaining_usd"], "0.25")
+        for field in ("starting_usd", "spent_usd", "usage_percent"):
+            self.assertIsNone(summary["reports"][0][field])
+
+    def test_repair_of_revised_mr_uses_original_head_not_failed_candidate(self):
+        self.select()
+        w = self.worker()
+        self.drain(w, self.start())
+        original = self.state()["mrs"][0]
+        for scenario in ("normal", "repair", "repair"):
+            self.select(scenario=scenario)
+            mr = self.state()["mrs"][0]
+            jid = self.start(action="revise", mr_id=mr["id"], expected_head_sha=mr["head_sha"],
+                             reason="驗證原始來源")
+            done = self.drain(w, jid)
+            self.assertEqual(done["job"]["state"], "COMPLETED")
+            current = self.state()["mrs"]
+            self.assertEqual([m["iid"] for m in current], [original["iid"]])
+            self.assertNotEqual(current[0]["head_sha"], mr["head_sha"])
+            self.assertEqual(done["job"]["repair_count"], int(scenario == "repair"))
+        detail = self.api("/merge-requests/"+original["id"])
+        self.assertEqual(len(detail["history"]), 4)
+        self.assertCountEqual(current[0]["cycle_ids"], [h["cycle_id"] for h in detail["history"]])
+
     def test_unsafe_candidate_cannot_reach_gitlab(self):
         w = self.worker()
         self.select(scenario="unsafe")

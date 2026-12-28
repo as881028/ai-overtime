@@ -377,7 +377,11 @@ def run(task, workdir):
     if scenario == "broken" or (scenario == "repair" and phase == "OPTIMIZE"):
         variant = WRONG
     elif task.get("previous_sha"):
-        variant = FIRST if restored == diff(_files(task, NEXT)) else NEXT
+        # A repair checkpoint contains the rejected candidate. Compare the
+        # alternative against the pinned MR head, independent of that checkpoint.
+        original = task.get("previous_digest") or hashlib.sha256(restored.encode()).hexdigest()
+        alternative = hashlib.sha256(diff(_files(task, NEXT)).encode()).hexdigest()
+        variant = FIRST if original == alternative else NEXT
     else:
         variant = FIRST
     summary = f"{module} 候選已產生，等待獨立驗證"

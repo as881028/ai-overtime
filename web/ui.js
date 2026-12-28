@@ -112,7 +112,12 @@ export function list(key, items, columns, row, options = {}) {
     const needle = query.text.trim().toLocaleLowerCase();
     const matches = items.filter(item =>
       (!needle || search(item).toLocaleLowerCase().includes(needle)) &&
-      filters.every(([label, , read]) => !query.picks[label] || String(read(item)) === query.picks[label]));
+      filters.every(([label, , read]) => {
+        const selected = query.picks[label];
+        if (!selected) return true;
+        const value = read(item);
+        return Array.isArray(value) ? value.includes(selected) : String(value) === selected;
+      }));
     const pages = Math.max(1, Math.ceil(matches.length / size));
     query.page = Math.min(pages - 1, Math.max(0, query.page));
     const start = query.page * size;

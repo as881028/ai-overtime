@@ -138,7 +138,7 @@ async function refresh(force = false) {
       const monday = new Date(data.now).toLocaleDateString("en-US", {timeZone:data.settings.timezone, weekday:"short"}) === "Mon";
       const previous = data.reports.find(r => r.cycle_id === data.last_scheduled_cycle_id) || data.reports.find(r => r.mode === "scheduled");
       if (!location.hash && monday && previous && data.mrs.some(m =>
-        m.cycle_id === previous.cycle_id && ["opened", "stale"].includes(m.state))) {
+        m.cycle_ids.includes(previous.cycle_id) && ["opened", "stale"].includes(m.state))) {
         state.reviewCycle = previous.cycle_id;
         history.replaceState(null, "", "#mrs");
       }

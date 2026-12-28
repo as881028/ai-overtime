@@ -147,7 +147,9 @@ class Views:
             prompts=self.db["prompts"].values(), reports=reports, weekly=weekly, events=self.events(),
             jobs=sorted([self.job_view(j) for j in self.db["jobs"].values()],
                         key=lambda x:x["created_at"], reverse=True),
-            mrs=[omit(m,"patch","history") for m in self.db["mrs"].values()],
+            mrs=[dict(omit(m, "patch", "history"), cycle_ids=sorted(
+                {v["cycle_id"] for v in [m] + m.get("history", []) if v.get("cycle_id")}))
+                for m in self.db["mrs"].values()],
             ready_count=sum(w["state"] == "ready" for w in workers),
             active_count=len(self.active_jobs()), mr_count=len(self.db["mrs"].values()),
             remaining_usd=usd(amount(recent.values())) if len(recent)>1 else None)
