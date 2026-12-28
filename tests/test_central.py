@@ -1260,6 +1260,62 @@ class CentralTests(unittest.TestCase):
         stop = self.state()["stops"][0]
         self.assertEqual((stop["total"], stop["confirmed"]), (1, 1))
 
+    def test_early_resume_preserves_unacknowledged_device_only_across_restart(self):
+        from overtime.client import RequestError
+        self.select()
+        w = self.worker()
+        other = self.worker("other")
+        self.start()
+        stop = {}
+        def disconnect(task, root, poll):
+            stop.update(self.api("/controls", dict(scope="repo", action="stop", target_id="search-api")))
+            raise RequestError("OFFLINE")
+        w.runner = disconnect
+        self.assertEqual(w.step(), "OFFLINE")
+        self.assertEqual(self.state()["stops"][0]["confirmed"], 0)
+        self.api("/controls", dict(scope="repo", action="resume", target_id="search-api",
+                 expected_stop_id=stop["stop_id"], expected_control_version=stop["control_version"],
+                 generation=self.state()["generation"]))
+        self.assertFalse(self.state()["stops"])
+        self.app = App(self.home/"hub", self.password, clock=lambda:self.now)
+        self.sign_in()
+        w = Worker(w.root, client=InProcess(self.app))
+        other = Worker(other.root, client=InProcess(self.app))
+        self.select("reports")
+        self.start(repo_id="reports", worker_id=w.state["worker_id"])
+        self.now += timedelta(seconds=5)  # original interrupted scan is ready again
+        self.assertEqual(w.step(), "STOPPED")
+        self.assertFalse(w.client.claims)
+        self.assertIn(stop["stop_id"], w.hb["stop_requests"])
+        self.assertEqual(other.step(), "QUEUED")
+        self.assertEqual(other.client.claims[-1]["repo_id"], "search-api")
+        self.assertEqual(w.step(), "QUEUED")
+        self.assertEqual(w.hb["stop_requests"], [])
+        self.assertEqual([claim["repo_id"] for claim in w.client.claims], ["reports"])
+
+    def test_stop_event_remains_resumable_after_job_expires(self):
+        self.select()
+        jid = self.start()
+        stop = self.api("/controls", dict(scope="job", action="stop", target_id=jid))
+        self.api("/controls", dict(scope="job", action="cancel", target_id=jid))
+        self.now += timedelta(days=181)
+        self.app.tick()
+        self.sign_in()
+        state = self.state()
+        self.assertFalse(state["jobs"])
+        self.assertEqual(len(state["stops"]), 1)
+        body = dict(scope="job", action="resume", target_id=jid, generation=state["generation"],
+                    expected_stop_id=stop["stop_id"], expected_control_version=state["control_version"])
+        with self.assertRaises(Problem):
+            self.api("/controls", dict(body, target_id="other"))
+        with self.assertRaises(Problem):
+            self.api("/controls", dict(body, expected_control_version=stop["control_version"]))
+        self.api("/controls", body)
+        self.assertFalse(self.state()["stops"])
+        self.assertFalse(self.state()["jobs"])
+        with self.assertRaises(Problem):
+            self.api("/controls", dict(scope="job", action="stop", target_id=jid))
+
     def test_unsafe_candidate_cannot_reach_gitlab(self):
         w = self.worker()
         self.select(scenario="unsafe")

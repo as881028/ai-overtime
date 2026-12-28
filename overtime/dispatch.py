@@ -51,14 +51,19 @@ class Dispatch:
             for s in pending:
                 if s["stop_id"] in acks:
                     s.setdefault("acknowledged", []).append(w["worker_id"])
+            if w.get("pending_stop", {}).get("stop_id") in acks:
+                w.pop("pending_stop")
             pending = self.pending_stops(w)
+        requests = [s["stop_id"] for s in pending]
+        if w.get("pending_stop"):
+            requests.append(w["pending_stop"]["stop_id"])
         w.update(last_seen_at=self.ts, version=identifier(data["version"]),
                  idle=boolean(data["idle"]), ready=boolean(data["ready"]), reason=reason,
                  update_status=update if update in ("CURRENT", "VERIFIED", "REJECTED") else "FAILED")
         active = next((j for j in self.active_jobs() if j.get("worker_id") == w["worker_id"]), None)
         stale = reason == "RUNNING" and (not active or
                 data.get("attempt_id", active["attempt_id"]) != active["attempt_id"])
-        stop = bool(stale or w["pause_id"] or self.stopped(active, w)
+        stop = bool(stale or w["pause_id"] or w.get("pending_stop") or self.stopped(active, w)
                     or any(s["action"] == "stop" for s in pending))
         if stop:
             w["ready"] = False
@@ -68,7 +73,7 @@ class Dispatch:
                 self.interrupted(active, self.db["attempts"][active["attempt_id"]], reason)
         prepare = not stop and bool(w["idle"] and self.eligible_jobs(w))
         return 200, dict(worker_id=w["worker_id"], server_time=self.ts, prepare=prepare,
-                         stop=stop, stop_requests=[s["stop_id"] for s in pending],
+                         stop=stop, stop_requests=requests,
                          reason=reason, period_id=self.period, near_usd=self.settings["near_usd"],
                          generation=self.meta["generation"], control_version=w["control_version"],
                          stop_id=w["pause_id"], heartbeat_seconds=30, update=self.settings["worker_version"])
@@ -83,6 +88,7 @@ class Dispatch:
         else:
             if action == "revoke":
                 w["revoked"] = True
+                w.pop("pending_stop", None)
             w["pause_id"] = uid("pause")
             for j in self.active_jobs():
                 if j["worker_id"] == w["worker_id"]:
@@ -152,7 +158,7 @@ class Dispatch:
         return available if available >= money(s.get("minimum_usd", "1.00")) else Decimal(0)
 
     def eligible_jobs(self, w):
-        if (w["pause_id"] or w["revoked"] or not self.recent(w) or
+        if (w["pause_id"] or w.get("pending_stop") or w["revoked"] or not self.recent(w) or
                 self.stopped(worker=w, new=True) or
                 any(s["action"] == "stop" for s in self.pending_stops(w))):
             return []

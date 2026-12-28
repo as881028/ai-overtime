@@ -14,7 +14,7 @@ const reasons = {
   NO_DESKTOP: "沒有桌面環境", RESOURCES: "資源不足", PAUSED: "已暫停", OFFLINE: "離線", AUTH_REQUIRED: "需本人授權",
   SUBJECT_MISMATCH: "帳號不符", QUOTA_ERROR: "額度讀取失敗", NO_BALANCE: "無可用餘額", STOPPED: "已停止", ERROR: "異常",
 };
-const reason = w => reasons[w.reason] || w.auth_state || w.auth_status || w.reason || "未知";
+const reason = w => w.pending_stop ? "等待原機確認停止" : reasons[w.reason] || w.auth_state || w.auth_status || w.reason || "未知";
 const scenarios = {
   normal: "正常改善", repair: "修復後通過", broken: "修復耗盡", no_gain: "沒有改善",
   ambiguous: "需求不明", ci_fail: "CI 失敗", unsafe: "環境不安全",
@@ -51,13 +51,15 @@ export function register() {
 function workerDetail(w) {
   const view = modal(w.name);
   const stops = state.data.stops.filter(s => s.affected.includes(w.worker_id));
+  const receipts = stops.map(s => `${s.stop_id} · ${s.acknowledged?.includes(w.worker_id) ? "已回應" : "等待回應"}`);
+  if (w.pending_stop) receipts.push(w.pending_stop.stop_id + " · 已解除限制，等待原機確認停止");
   view.body.append(facts([
     ["裝置識別碼", mono(w.worker_id)], ["綁定帳號", w.subject], ["狀態", deviceStates[w.state] || w.state],
     ["最後心跳", date(w.last_seen_at, "full")], ["本機授權", reason(w)],
     ["目前版本", w.version], ["指定版本", state.data.settings.worker_version || "未指定"],
     ["更新狀態", ({CURRENT:"目前版本", VERIFIED:"已驗證", REJECTED:"已拒絕", FAILED:"更新失敗"})[w.update_status] || "無回報"], ["餘額", money(w.remaining_usd)],
     ["有效性", w.quota_valid ? "仍有效" : "僅供歷史查閱"], ["觀測時間", date(w.observed_at, "full")], ["目前工作", w.job_id ? btn(w.job_id, () => jobDetail(w.job_id), "link") : "無"],
-    ["停止回執", stops.map(s => `${s.stop_id} · ${s.acknowledged?.includes(w.worker_id) ? "已回應" : "等待回應"}`).join("、") || "無停止事件"],
+    ["停止回執", receipts.join("、") || "無停止事件"],
     ["原因／錯誤", w.reason || w.last_error || "無"],
   ]));
   view.footer.append(btn("關閉", view.close));

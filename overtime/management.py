@@ -130,7 +130,7 @@ class Management:
                 action in ("stop", "cancel", "resume", "pause"), "未知控制操作")
         if scope == "global":
             require(target == "*")
-        else:
+        elif action != "resume":
             must(self.db[scope+"s"], target)
         if action == "cancel":
             require(scope == "job" and self.db["jobs"][target]["state"] not in FINAL)
@@ -143,6 +143,13 @@ class Management:
                     and self.meta["generation"] == data.get("generation"),
                     "停止事件已改變，請重新核對")
             require(not self.meta["restoring"], "還原狀態尚未核對")
+            # Release the scope immediately. A disconnected original device
+            # must still process its latest stop before accepting another lease.
+            if s["action"] == "stop":
+                for wid in set(s["affected"]) - set(s.get("acknowledged", [])):
+                    w = self.db["workers"][wid]
+                    if not w["revoked"] and s["version"] > w.get("pending_stop", {}).get("version", 0):
+                        w["pending_stop"] = dict(stop_id=sid, version=s["version"])
             self.db["stops"][sid] = None
         else:
             require(action != "pause" or scope == "global")

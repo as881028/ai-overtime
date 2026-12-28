@@ -38,7 +38,7 @@ class Views:
                 snap = None
             if w["revoked"]:
                 state, snap = "revoked", None
-            elif w["pause_id"] or self.stopped(worker=w):
+            elif w["pause_id"] or w.get("pending_stop") or self.stopped(worker=w):
                 state = "paused"
             elif not self.recent(w):
                 state = "offline"
