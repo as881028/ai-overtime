@@ -75,8 +75,11 @@ export async function preview(payload) {
     const onlyExisting = !p.new_repos.length;
     const item = target ? `${repo(target.repo_id)} !${target.iid}` : job ? repo(job.repo_id) :
       worker_id ? worker(worker_id) : repo_id ? repo(repo_id) : "所有已選專案";
-    view.body.replaceChildren(note(onlyExisting ? "所選專案已有工作，保留原指派與計費人。這次不另開工作。" :
+    const noWork = onlyExisting && !p.reused.length;
+    const skipped = p.skipped_repos.map(repo).join("、");
+    view.body.replaceChildren(note(onlyExisting ? "這次不另開工作，原有指派與計費規則保持不變。" :
         (data.mock ? "模擬環境不會產生實際扣款。" : "") + "請確認本次授權的範圍和期限。"),
+      ...(skipped ? [note(skipped + " 已有 MR 涵蓋全部範圍，這次略過。")] : []),
       ...p.reused.map(j => facts([
         ["沿用既有工作", repo(j.repo_id)],
         ["原工作", btn(j.job_id, async () => {
@@ -99,12 +102,12 @@ export async function preview(payload) {
       ])]), mute(`時間以 ${data.settings.timezone} 顯示。逾期須重新預覽。`));
     const endpoint = mr_id ? `/merge-requests/${path(mr_id)}/${action}` :
       action === "reopen" ? `/repair-chains/${path(p.repair_chain_id)}/reopen` : "/jobs";
-    view.submit(onlyExisting ? "查看既有工作" : "確認" + labels[action], async () => {
+    view.submit(noWork ? "查看成果" : onlyExisting ? "查看既有工作" : "確認" + labels[action], async () => {
       const receipt = await api(endpoint, {...request, preview_id: p.preview_id});
       const kept = receipt.reused_job_ids.length;
       done(view, `新增 ${receipt.job_ids.length - kept} 筆工作` + (kept ? `，沿用 ${kept} 筆` : ""));
       document.querySelectorAll("dialog").forEach(d => d.close());
-      location.hash = "jobs";
+      location.hash = noWork ? "mrs" : "jobs";
     }, "primary", "play");
   } catch (err) {
     view.body.replaceChildren();

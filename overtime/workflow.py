@@ -20,6 +20,10 @@ class Workflow:
         return any(m["repo_id"] == repo_id and m["module"] == module
                    and m["state"] not in ("merged", "closed") for m in self.db["mrs"].values())
 
+    def scan_modules(self, repo):
+        return sorted(p["module"] for p in runner.plan(repo["enabled_steps"])
+                      if not self.covered(repo["repo_id"], p["module"]))
+
     def queue(self, repo, cycle, actor, kind="scan", worker_id=None, mr=None, reason="", chain=None):
         rid = repo["repo_id"]
         require(repo["selected"] and repo["available"] and repo["enabled_steps"],
@@ -129,7 +133,11 @@ class Workflow:
                 if not self.locked(active) and active["deadline"] <= self.ts:
                     self.continue_scan(active, cycle)
                 continue
-            self.queue(r, cycle, "scheduler")
+            if self.scan_modules(r):
+                self.queue(r, cycle, "scheduler")
+            else:
+                cycle["scanned"].append(rid)
+                self.event(rid + " 已有 MR 涵蓋全部範圍，略過")
 
     def continue_scan(self, job, cycle):
         job.update(cycle_id=cycle["cycle_id"], deadline=cycle["deadline"], requested_worker=None)

@@ -219,6 +219,13 @@ async function smoke() {
     console.log("PASS revise in place, head change invalidated earlier review, original job links to MR");
 
     await nav("系統總覽");
+    await click("啟動全部");
+    await dialog.getByText(/已有 MR 涵蓋全部範圍/).waitFor();
+    await click("查看成果");
+    await page.getByRole("heading", {name:"成果", exact:true}).waitFor();
+    assert.equal(await button("詳情").count(), 1);
+    console.log("PASS covered scope offers existing results without new work");
+    await nav("系統總覽");
     await click("月報");
     await page.locator(".report-content").getByText("已隱藏", {exact:true}).waitFor();
     await click("週報");

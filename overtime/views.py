@@ -79,13 +79,16 @@ class Views:
             start = min(c["started_at"] for c in cycles)
             details = time_of(start) > self.now-timedelta(days=180)
             # Avoid disclosing a single account by subtraction between nested aggregates.
+            charged = {call["cycle_id"] for call in calls}
+            participating = [c for c in cycles if c["balances"] or c.get("participants_started")
+                             or c["cycle_id"] in charged]
             visible = (details and bool(balances)
-                       and all(len(c["balances"]) > 1 for c in cycles)
-                       and len({tuple(sorted(c["balances"])) for c in cycles}) == 1)
+                       and all(len(c["balances"]) > 1 for c in participating)
+                       and len({tuple(sorted(c["balances"])) for c in participating}) == 1)
             total = amount(balances.values())
             spent = amount(c["amount_usd"] for c in calls if c["state"] == "ended")
             usage = (float(round(spent * 100/total, 2)) if visible and total and not unknown
-                     and len({c["period_id"] for c in cycles}) == 1 else None)
+                     and len({c["period_id"] for c in participating}) == 1 else None)
             archived = [j for j in self.db["totals"].values() if ids.intersection(j["cycles"])]
             # A multi-week job participates once per group. Attribute its
             # terminal state and each published change only to their own cycles.

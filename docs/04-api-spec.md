@@ -84,7 +84,7 @@ Worker 領工後的操作帶入 `attempt_id`、`generation`、`epoch`、`run_id`
 |---|---|
 | GET /workers、POST /registration-codes | 查詢註冊、在線、額度及錯誤狀態。產生有期限的一次性碼，僅簽發時顯示原值 |
 | POST /repos/sync、GET /repos、PATCH /repos/{id} | 同步可見清單、分頁搜尋、儲存勾選和模板。更新需核對設定版本 |
-| POST /action-previews | 回傳一次性 preview_id、動作、範圍、版本、計費對象或配對規則、時段、截止和預覽有效期限。分列新增專案與沿用的原工作、原計費規則及期限。確認前若範圍改變須重新預覽。只讀中央有效資訊，不觸發模型或開啟瀏覽器 |
+| POST /action-previews | 回傳一次性 preview_id、動作、範圍、版本、計費對象或配對規則、時段、截止和預覽有效期限。分列新增專案、已由 MR 涵蓋而略過的範圍、沿用的原工作、原計費規則及期限。確認前若範圍改變須重新預覽。只讀中央有效資訊，不觸發模型或開啟瀏覽器 |
 | POST /jobs、GET /jobs/{id}、GET /jobs/{id}/events | 全部、指定 Repo、指定 Worker、重跑。POST 需 preview_id。查狀態與去識別化事件，可依事件 ID 接續讀取 |
 | GET /operations、POST /operations/{id}/reconcile | 管理員列出未決操作，要求依可信來源重新對帳。無證據時仍為未知，不能按鈕強制成功 |
 | POST /repair-chains/{id}/reopen | 管理員核對失敗原因並提交理由和原鏈版本。原子以相符的 preview_id 建立關聯請求與新鏈，舊鏈保留。同一原鏈不能開出兩條新鏈，仍須正常取得派工授權 |

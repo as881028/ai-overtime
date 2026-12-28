@@ -533,8 +533,13 @@ class CentralTests(unittest.TestCase):
         with self.app.lab._project("search-api") as project:
             project.git("update-ref", "refs/heads/"+mr["branch"], mr["base_sha"], mr["head_sha"])
         self.assertEqual(self.api("/gitlab/events", dict(id=mr["id"]))["state"], "stale")
-        job = self.start()
-        self.assertEqual(self.drain(w, job)["job"]["amount_usd"], "0.00")
+        data = dict(action="run", repo_id="search-api")
+        p = self.api("/action-previews", data)
+        result = self.api("/jobs", dict(data, preview_id=p["preview_id"]))
+        self.assertEqual(result["skipped_repos"], ["search-api"])
+        self.assertEqual(result["job_ids"], [])
+        self.assertEqual(w.step(), "IDLE")
+        self.assertEqual(len(self.state()["jobs"]), 1)
         self.select(enabled_steps=["BUG_FIX", "MEMORY"])
         details = self.drain(w, self.start())
         self.assertEqual([c["module"] for c in details["changes"]], ["report"])
@@ -790,6 +795,58 @@ class CentralTests(unittest.TestCase):
         with self.assertRaises(Problem):
             self.api("/jobs", dict(body, preview_id=preview["preview_id"]))
         self.assertEqual(len(self.state()["jobs"]), 1)
+
+    def test_revoked_target_cannot_receive_new_jobs_from_old_preview(self):
+        self.select()
+        alice = self.worker("alice")
+        bob = self.worker("bob")
+        body = dict(action="run", worker_id=alice.state["worker_id"])
+        preview = self.api("/action-previews", body)
+        alice.revoke()
+        with self.assertRaises(Problem) as error:
+            self.api("/jobs",dict(body,preview_id=preview["preview_id"]))
+        self.assertEqual(error.exception.status, 409)
+        self.assertEqual(self.state()["jobs"], [])
+        self.start(worker_id=bob.state["worker_id"])
+        self.assertEqual(bob.step(), "QUEUED")
+
+    def test_fully_covered_rescan_is_excluded_from_reports_and_new_work(self):
+        self.select()
+        jid = self.start()
+        a = self.worker("first", remaining_usd="83.40", cost_usd="35.00")
+        b = self.worker("second", remaining_usd="19.60", cost_usd="7.25")
+        a.step()
+        a.step()
+        self.app.tick()
+        self.drain(b, jid)
+        self.now += timedelta(seconds=1)
+        data = dict(action="run", mode="now")
+        p = self.api("/action-previews", data)
+        result = self.api("/jobs", dict(data, preview_id=p["preview_id"]))
+        for group in ("week", "month"):
+            r = self.app.request("GET", "/reports", session=self.session, query={"group":group})[1]["reports"][0]
+            self.assertEqual((r["completed"], r["usage_percent"]), (1, 75.0))
+        self.assertEqual(p["new_repos"], [])
+        self.assertEqual(p["skipped_repos"], ["search-api"])
+        self.assertEqual(result["job_ids"], [])
+        self.assertEqual(len(self.state()["reports"]), 1)
+        self.now += timedelta(minutes=2)
+        self.app.tick()
+        self.assertEqual([j["job_id"] for j in self.state()["jobs"]], [jid])
+        summary = self.app.request("GET", "/reports", session=self.session, query={"group":"week"})[1]
+        self.assertEqual(summary["reports"][0]["usage_percent"], 75.0)
+
+    def test_preview_all_rechecks_catalog_but_explicit_target_stays_scoped(self):
+        self.select()
+        all_repos = dict(action="run")
+        single = dict(action="run", repo_id="search-api")
+        first = self.api("/action-previews", all_repos)
+        second = self.api("/action-previews", single)
+        self.select("reports")
+        with self.assertRaises(Problem):
+            self.api("/jobs", dict(all_repos, preview_id=first["preview_id"]))
+        self.api("/jobs", dict(single, preview_id=second["preview_id"]))
+        self.assertEqual([j["repo_id"] for j in self.state()["jobs"]], ["search-api"])
 
     def test_unsafe_candidate_cannot_reach_gitlab(self):
         w = self.worker()
