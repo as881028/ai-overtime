@@ -5,6 +5,7 @@ import re
 import secrets
 
 from . import runner
+from .client import inference_id
 from .core import (FINAL, UNRESOLVED, Problem, boolean, digest, field, identifier, iso,
                    money, must, number, require, time_of, uid, usd)
 
@@ -236,6 +237,9 @@ class Dispatch:
                  revision_id=c["revision_id"], started_at=self.ts, outcome=None,
                  sequence=0, call_id=None)
         self.db["attempts"][aid] = a
+        # A device cannot take its next lease until it settles this one.
+        # Keep one opaque comparison value on that credential, never a permit.
+        self.device["last_proof"] = self.proof(a, inference_id(a["run_id"]), "no_permit", aid)
         self.db["cycles"][j["cycle_id"]]["participants_started"] = True
         j.update(worker_id=w["worker_id"], attempt_id=aid)
         self.set_phase(j, j["phase"], "RUNNING")
@@ -309,7 +313,26 @@ class Dispatch:
             state="inflight", send_before=until, amount_usd=None, max_cost_usd=usd(cap),
             snapshot_id=s["snapshot_id"], created_at=self.ts)
         a["call_id"] = key
+        self.device.pop("last_proof", None)
         return 201, dict(authorized=True, send_before=until, state="inflight")
+
+    def proof(self, data, call_id, state, attempt_id=None):
+        fields = [self.device["worker_id"], *(data.get(k) for k in BINDING), call_id, state]
+        if state == "ended":
+            fields.extend([data.get("receipt_ref"), data.get("amount_usd")])
+        elif state == "no_permit":
+            fields.append(attempt_id)
+        return digest(fields)
+
+    def retired_receipt(self, key, data, state, retired_attempt=None):
+        # Only acknowledge a local proof for the same device and execution.
+        # Never infer a debit from missing rows or recreate a retired record.
+        stored = self.device.get("last_proof")
+        confirmed = state in ("ended", "unsent") and stored == self.proof(data, key, state)
+        if not confirmed and state == "unsent" and retired_attempt:
+            confirmed = stored == self.proof(data, key, "no_permit", retired_attempt)
+        require(confirmed, "查無可核對的原始收據", "NOT_FOUND", 404)
+        return 200, dict(state=state, authorized=False, retired=True)
 
     def call_binding(self, call):
         # A settlement may outlive its job. The retained binding grants no lease.
@@ -322,19 +345,26 @@ class Dispatch:
         if prior:
             require(prior["attempt_id"] == data.get("attempt_id"), "呼叫編號不符")
             return self.outcome(w, key, dict(data, state="unsent"))
-        a = must(self.db["attempts"], data["attempt_id"])
+        a = self.db["attempts"].get(identifier(data["attempt_id"]))
+        if not a:
+            return self.retired_receipt(key, data, "unsent", data["attempt_id"])
         self.binding(w, a, data)
-        require(a["call_id"] in (None, key), "呼叫不屬於此輪執行")
+        if a["call_id"] == key:
+            return self.retired_receipt(key, data, "unsent")
+        require(a["call_id"] is None, "呼叫不屬於此輪執行")
         j = self.db["jobs"][a["job_id"]]
         a["call_id"] = key
         self.db["calls"][key] = dict(call_id=key, attempt_id=a["attempt_id"],
             job_id=a["job_id"], repo_id=j["repo_id"], subject=a["subject"],
             cycle_id=a["cycle_id"], period_id=a["period_id"], state="unsent",
             created_at=self.ts, ended_at=self.ts, amount_usd=None)
+        self.device["last_proof"] = self.proof(data, key, "unsent")
         return 202, dict(state="unsent")
 
     def outcome(self, w, call_id, data):
-        call = must(self.db["calls"], call_id)
+        call = self.db["calls"].get(identifier(call_id))
+        if not call:
+            return self.retired_receipt(call_id, data, data["state"])
         a = self.call_binding(call)
         self.binding(w, a, data)
         state = data["state"]
@@ -351,16 +381,23 @@ class Dispatch:
                 self.db["limits"][key] = dict(used=usd(used), created_at=self.ts)
                 self.db["receipts"][receipt] = dict(call_id=call_id, created_at=self.ts)
                 call.update(receipt_ref=receipt, amount_usd=usd(cost))
-                j = self.db["jobs"][call["job_id"]]
-                j["amount_usd"] = usd(Decimal(j["amount_usd"]) + cost)
-                # The release may have preceded the ledger receipt. Unknown
-                # calls hold the repo lock, so the phase cannot have advanced.
-                if a.get("interrupted") and j["state"] not in FINAL:
-                    self.count_retry(j, a, delayed=True)
-                key = call["repo_id"] + "/" + j["model"] + "/" + a["phase"]
+                j = self.db["jobs"].get(call["job_id"])
+                if j:
+                    j["amount_usd"] = usd(Decimal(j["amount_usd"]) + cost)
+                    # A delayed charge counts toward retries only on a live job.
+                    if a.get("interrupted") and j["state"] not in FINAL:
+                        self.count_retry(j, a, delayed=True)
+                    key = call["repo_id"] + "/" + j["model"] + "/" + a["phase"]
+                else:
+                    require(self.db["totals"].get(call["job_id"]) and call.get("estimate_key"),
+                            "原工作尚待核對")
+                    key = call["estimate_key"]
                 stats = self.db["estimates"].get(key, {"sum": "0", "n": 0})
                 self.db["estimates"][key] = dict(sum=usd(Decimal(stats["sum"])+cost), n=stats["n"]+1)
             call.update(state=state, ended_at=self.ts)
+            if state not in UNRESOLVED:
+                call.pop("estimate_key", None)
+                self.device["last_proof"] = self.proof(data, call_id, state)
         else:
             require(call["state"] == state, "已結算的操作不能更改")
         return 202, dict(state=state)

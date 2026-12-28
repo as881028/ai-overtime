@@ -1024,6 +1024,124 @@ class CentralTests(unittest.TestCase):
             for name in ("attempts", "jobs", "receipts", "limits"):
                 self.assertFalse(tx[name].values())
 
+    def test_cancelled_unsettled_jobs_drop_code_and_history_before_late_payment(self):
+        self.select()
+        w = self.worker()
+        jid = self.start()
+        self.assertEqual(w.step(), "QUEUED")
+        self.assertEqual(w.step(), "WAITING")
+        self.app.tick()
+        w.mocks["gateway"] = "timeout"
+        self.assertEqual(w.step(), "OUTCOME_UNKNOWN")
+        self.api("/controls", dict(scope="job", action="cancel", target_id=jid))
+        self.select(selected=False)
+        self.assertTrue(self.api("/jobs/"+jid)["changes"][0]["patch"])
+        self.now += timedelta(days=8)
+        self.app.tick()
+        self.sign_in()
+        self.assertNotIn("patch", self.api("/jobs/"+jid)["changes"][0])
+        with self.app.store.transaction() as tx:
+            self.assertFalse(tx["checkpoints"].values())
+        self.now += timedelta(days=173)
+        self.app.tick()
+        self.sign_in()
+        self.assertFalse(self.state()["jobs"])
+        self.assertEqual(len(self.state()["operations"]), 1)
+        with self.app.store.transaction() as tx:
+            self.assertFalse(tx["attempts"].values())
+            self.assertEqual(len(tx["calls"].values()), 1)
+        self.select()
+        self.start()
+        self.assertEqual(self.worker("bob").step(), "IDLE")  # Repo still locked
+        self.select("reports")
+        self.start(repo_id="reports")
+        self.assertEqual(self.worker().step(), "IDLE")  # Account still locked
+        self.assertEqual(w.reconcile(), "RECONCILED")
+        self.assertFalse(self.state()["operations"])
+        self.assertNotIn(jid, [j["job_id"] for j in self.state()["jobs"]])
+        with self.app.store.transaction() as tx:
+            self.assertEqual([r["used"] for r in tx["limits"].values()], ["1.00"])
+        self.assertEqual(self.worker("fresh", remaining_usd="500.00").step(), "QUEUED")
+
+    def test_offline_pre_permit_recovery_requires_original_binding_after_purge(self):
+        from overtime.client import RequestError
+        self.select()
+        w = self.worker()
+        jid = self.start()
+        post = w.client.post
+        lost = []
+        def disconnect(route, body, **opts):
+            if route.endswith("/calls"):
+                lost.append((route, body, opts))
+                raise RequestError("NETWORK_ERROR")
+            return post(route, body, **opts)
+        w.client.post = disconnect
+        self.assertEqual(w.step(), "NETWORK_ERROR")
+        w.client.post = post
+        pending = w.state["unknown"]
+        with self.assertRaises(RequestError):
+            post("/calls/"+pending["call_id"]+"/outcome",
+                 dict(pending["binding"], attempt_id=pending["attempt_id"], state="unsent"))
+        self.api("/controls", dict(scope="job", action="cancel", target_id=jid))
+        self.select(selected=False)
+        self.now += timedelta(days=181)
+        self.app.tick()
+        self.sign_in()
+        p = w.state["unknown"]
+        route = "/calls/"+p["call_id"]+"/unsent"
+        data = dict(p["binding"], attempt_id=p["attempt_id"])
+        with self.assertRaises(RequestError):
+            self.worker("other").client.post(route, data)
+        with self.assertRaises(RequestError):
+            post(route, dict(data, run_id="other"))
+        with self.assertRaises(RequestError):
+            post("/calls/unrelated/unsent", data)
+        self.assertEqual(w.reconcile(), "RECONCILED")
+        self.assertEqual(w.step(), "IDLE")
+        delayed, body, opts = lost[0]
+        with self.assertRaises(RequestError):
+            post(delayed, body, **opts)
+        with self.app.store.transaction() as tx:
+            for name in ("attempts", "jobs", "calls", "receipts", "limits"):
+                self.assertFalse(tx[name].values())
+
+    def test_lost_payment_confirmation_after_receipt_expiry_needs_original_proof(self):
+        from overtime.client import RequestError
+        self.select()
+        w = self.worker(gateway="timeout")
+        jid = self.start()
+        self.assertEqual(w.step(), "OUTCOME_UNKNOWN")
+        self.api("/controls", dict(scope="job", action="cancel", target_id=jid))
+        self.select(selected=False)
+        post = w.client.post
+        sent = {}
+        def disconnect(route, body, **opts):
+            post(route, body, **opts)
+            sent.update(body)
+            raise RequestError("NETWORK_ERROR")
+        w.client.post = disconnect
+        with self.assertRaises(RequestError):
+            w.reconcile()
+        w.client.post = post
+        self.now += timedelta(days=181)
+        self.app.tick()
+        self.sign_in()
+        p = w.state["unknown"]
+        route = "/calls/"+p["call_id"]
+        with self.assertRaisesRegex(RequestError, "NOT_FOUND"):
+            w.client.get(route)
+        with self.assertRaises(RequestError):
+            self.worker("other").client.post(route+"/outcome", sent)
+        with self.assertRaises(RequestError):
+            post(route+"/outcome", dict(sent, receipt_ref="unrelated"))
+        with self.assertRaises(RequestError):
+            post(route+"/unsent", dict(p["binding"], attempt_id=p["attempt_id"]))
+        self.assertEqual(w.reconcile(), "RECONCILED")
+        self.assertEqual(w.step(), "IDLE")
+        with self.app.store.transaction() as tx:
+            for name in ("attempts", "jobs", "calls", "receipts", "limits"):
+                self.assertFalse(tx[name].values())
+
     def test_unsafe_candidate_cannot_reach_gitlab(self):
         w = self.worker()
         self.select(scenario="unsafe")

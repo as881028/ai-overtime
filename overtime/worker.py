@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 
-from .client import Client, RequestError
+from .client import Client, RequestError, inference_id
 from .local_mock import MockDPS, MockGateway, MockLedger, cents, money
 
 DEFAULT_SERVER = "http://127.0.0.1:8765"
@@ -508,7 +508,14 @@ class Worker:
         if pending.get("unsent"):
             proof = dict(state="unsent", amount_usd=None, receipt_ref=None)
         else:
-            _, current = self.client.get(path)
+            try:
+                _, current = self.client.get(path)
+            except RequestError as exc:
+                if exc.status != 404:
+                    raise
+                # Only a matching local proof acknowledged by the server can
+                # settle an expired receipt. Missing data alone proves nothing.
+                current = {}
             if current.get("state") in ("ended", "unsent"):
                 self.ledger.confirm(call_id)
                 return True
@@ -562,7 +569,7 @@ class Worker:
         cost = cents(self._options().get("cost_usd", "1.00"))
         if not cost or cost > self.balance:
             raise RequestError("NO_BALANCE")
-        call_id = uuid.uuid5(uuid.NAMESPACE_URL, "ai-overtime/" + self.task["run_id"]).hex
+        call_id = inference_id(self.task["run_id"])
         # Save the intent before the first network write, never the permit itself.
         binding = {k: self.task[k] for k in ("generation", "epoch", "run_id")}
         pending = self.state["unknown"] = dict(

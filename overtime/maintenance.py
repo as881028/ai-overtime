@@ -21,9 +21,9 @@ def prune(ctx):
                 db[table][rid] = None
     unresolved = set()
     for key, call in db["calls"].items():
-        if call["state"] in UNRESOLVED:
-            unresolved.add(call["job_id"])
-        elif call.get("ended_at",ctx.ts) <= day180:
+        # A pending charge holds the account and repo through the call itself.
+        # It must never extend the lifetime of cancelled source or job details.
+        if call["state"] not in UNRESOLVED and call.get("ended_at",ctx.ts) <= day180:
             db["calls"][key] = None
     for cycle in db["cycles"].values():
         if cycle["started_at"] <= day180:
@@ -41,9 +41,10 @@ def prune(ctx):
     for key, a in db["attempts"].items():
         if closed.get(a["job_id"],ctx.ts) <= day180:
             call = db["calls"].get(a.get("call_id"))
-            if call and call["attempt_id"] == key and call["state"] not in UNRESOLVED:
-                # Keep only the origin check until the late receipt itself expires.
+            if call and call["attempt_id"] == key:
                 call["settlement_binding"] = {k: a[k] for k in ("worker_id", *BINDING)}
+                if call["state"] in UNRESOLVED:
+                    call["estimate_key"] = "/".join((call["repo_id"], db["jobs"][a["job_id"]]["model"], a["phase"]))
             db["attempts"][key] = None
     for key, end in closed.items():
         j = db["jobs"][key]

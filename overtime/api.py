@@ -201,6 +201,7 @@ class App:
             if token:
                 record = tx["devices"].get(digest(token))
                 require(record, "裝置身分失效", "UNAUTHORIZED", 401)
+                ctx.device = record
                 w = tx["workers"][record["worker_id"]]
                 settling = ((method == "GET" and re.fullmatch("/calls/[^/]+", path)) or
                             (method == "POST" and re.fullmatch("/calls/[^/]+/(outcome|unsent)", path)))

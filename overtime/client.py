@@ -7,6 +7,10 @@ import uuid
 from urllib.parse import urlsplit
 
 
+def inference_id(run_id):
+    return uuid.uuid5(uuid.NAMESPACE_URL, "ai-overtime/" + run_id).hex
+
+
 class RequestError(Exception):
     def __init__(self, code, status=0):
         self.code = (code if isinstance(code, str) and re.fullmatch("[A-Z0-9_]{1,64}", code)
