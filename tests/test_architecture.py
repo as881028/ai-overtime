@@ -92,8 +92,25 @@ class Publication:
         self.pending = None
         self.receipts = set()
         self.iid = None
+        self.validation_id = 1
+        self.ci_result = None
+
+    def rerun(self):
+        if self.pending:
+            return False
+        self.validation_id += 1
+        self.ci_result = None
+        return True
+
+    def report(self, validation_id, passed):
+        if validation_id != self.validation_id or self.ci_result is not None:
+            return False
+        self.ci_result = passed
+        return True
 
     def claim(self, action, verified, ci_passed, *, isolated=True):
+        if self.ci_result is not True:
+            return False
         if isolated is not True or self.pending or not (self.current == verified == ci_passed):
             return False
         key = (self.current.revision_id, action)
@@ -330,6 +347,25 @@ class SourceBranch:
 
 
 class PublicationTests(unittest.TestCase):
+    def test_rerun_and_delayed_green_response(self):
+        current = from_spec(Candidate)
+        pub = Publication(current)
+        old = pub.validation_id
+        self.assertTrue(pub.report(old, True))
+        self.assertTrue(pub.claim("push", current, current))
+        self.assertFalse(pub.rerun())  # remote write unresolved
+        self.assertTrue(pub.reconcile((current.revision_id, "push")))
+        self.assertTrue(pub.rerun())
+        self.assertFalse(pub.claim("create", current, current))
+        self.assertTrue(pub.report(pub.validation_id, False))
+        self.assertFalse(pub.report(old, True))
+        self.assertFalse(pub.report(pub.validation_id, True))
+        self.assertFalse(pub.claim("create", current, current))
+        self.assertTrue(pub.rerun())
+        self.assertTrue(pub.report(pub.validation_id, True))
+        self.assertTrue(pub.claim("create", current, current))
+
+
     def test_source_changes_after_bot_read_before_mr_creation(self):
         approved = from_spec(Candidate).candidate_sha
         for mode in ("exclusive", "conditional", "unknown"):
@@ -348,6 +384,7 @@ class PublicationTests(unittest.TestCase):
     def test_unsafe_or_unknown_downstream_blocks_each_write(self):
         current = from_spec(Candidate)
         pub = Publication(current)
+        self.assertTrue(pub.report(pub.validation_id, True))
         self.assertFalse(pub.claim("push", current, current, isolated=False))
         self.assertTrue(pub.claim("push", current, current, isolated=True))
         self.assertTrue(pub.reconcile((current.revision_id, "push")))
@@ -357,6 +394,7 @@ class PublicationTests(unittest.TestCase):
     def test_each_evidence_field_must_match_both_reports(self):
         current = from_spec(Candidate)
         pub = Publication(current)
+        self.assertTrue(pub.report(pub.validation_id, True))
         for field in Candidate.__annotations__:
             old = replace(current, **{field: 0 if field == "rules_version" else "old"})
             self.assertFalse(pub.claim("push", old, current))
@@ -370,6 +408,7 @@ class PublicationTests(unittest.TestCase):
         second = replace(first, revision_id="rev-4", candidate_sha="second",
                          candidate_digest="second-digest")
         pub = Publication(first)
+        self.assertTrue(pub.report(pub.validation_id, True))
         self.assertFalse(pub.claim("create", first, first))
         for action in ("push", "create"):
             self.assertTrue(pub.claim(action, first, first))
@@ -379,7 +418,10 @@ class PublicationTests(unittest.TestCase):
             self.assertTrue(pub.reconcile(key, iid=17 if action == "create" else None))
             self.assertFalse(pub.claim(action, first, first))
         pub.current = second
+        self.assertTrue(pub.rerun())
+        self.assertTrue(pub.report(pub.validation_id, True))
         self.assertTrue(pub.claim("push", second, second))
         self.assertTrue(pub.reconcile((second.revision_id, "push")))
+        self.assertFalse(pub.claim("edit_description", second, second))
         self.assertFalse(pub.claim("create", second, second))
         self.assertEqual(pub.iid, 17)

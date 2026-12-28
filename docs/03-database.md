@@ -25,9 +25,9 @@
 | 候選版本 | revision_id、change_id、base_sha、candidate_sha、candidate_digest、rules_version、profile_digest、expected_head_sha | 候選及其驗收輸入不可變。同一成果可產生多個版本，僅目前版本可發佈 |
 | 人工操作預覽 | preview_id、actor_id、generation、control_versions、action、scope、mode、expected_head_sha、required_subject、period_id、cycle_id、deadline、expires_at、accepted_request_id | 由中央保存，綁定操作者與原點選條件。一次受理，預覽本身無權派工 |
 | MR 後續請求 | request_id、publication_id、job_id、requested_by、expected_head_sha、mode、billing_subject、deadline | 複審及退回關聯原發佈紀錄。立即請求綁定操作者，排程修改在派工時決定計費人 |
-| Session 與驗證 | run_id、change_id、revision_id、session_id、purpose、candidate_digest、rules_version、pipeline_id、verdict、evidence_ref | 保存識別碼與證據參照，不存對話。驗證 Session 不得等於任何產生該候選的 Session |
+| Session 與驗證 | run_id、change_id、revision_id、validation_id、session_id、purpose、candidate_digest、rules_version、pipeline_id、verdict、evidence_ref | 保存識別碼與證據參照，不存對話。驗證 Session 不得等於任何產生該候選的 Session |
 | MR 發佈 | publication_id、change_id、project_id、source_branch、target_branch、mr_iid、head_sha、state、url | 同一發佈鍵僅一筆，GitLab 專案與 MR IID 唯一。退回修改沿用同筆 |
-| 外部操作 | operation_id、publication_id、revision_id、action、expected_head_sha、state、receipt_ref | 發佈紀錄固定，每次版本及動作另有操作鍵。一筆意圖只能由一個執行者取得 |
+| 外部操作 | operation_id、publication_id、revision_id、validation_id、action、expected_head_sha、state、receipt_ref | 發佈紀錄固定，操作鍵按候選與動作去重。另綁定當前驗證批次，重驗不能重送已生效的動作 |
 | 用量與稽核 | event_id、attempt_id、call_id、actor_id、operation、source、amount_usd、outcome、occurred_at | 以事件識別碼去重。用量區分實際、估計與未知，排除認證原文 |
 
 ## 狀態與轉移
@@ -75,5 +75,5 @@
 
 1. 領工交易按固定順序鎖住 Repo、工作、計費主體及裝置，重新核對目前狀態。以唯一索引或鎖表保證同一 Repo、同一個人和同一 Worker 最多一個有效執行者。等待中的請求可排隊，不能另取並行執行權。
 2. 主機失聯後中央停止續約。撤銷舊執行權、關閉該階段的請求接納，確認舊授權已失效才推進 epoch。舊結果只能補登稽核及既有費用，不能推進狀態。詳見 [交接契約](05-worker.md)。
-3. CI、GitLab 發佈及大型檔案寫入均先記操作意圖，再執行外部呼叫並回填收據。網路逾時先查對方狀態。重複事件回傳原收據，不可再建 MR、再扣費或再加一次修復次數。
+3. 同一成果的 CI 重跑、驗收判定、版本替換及取得發佈操作共用一個交易鎖。鎖只涵蓋中央狀態轉移，外部呼叫期間以持久化的在途狀態排他。CI、GitLab 發佈及大型檔案寫入均先記操作意圖，再執行外部呼叫並回填收據。網路逾時先查對方狀態。重複事件回傳原收據，不可再建 MR、再扣費或再加一次修復次數。
 4. 狀態、原因、操作者與時間同一交易寫入。檢查點和日誌只在核准位置保存，期限與刪除規則見 [第 12 章](12-deployment.md)。
