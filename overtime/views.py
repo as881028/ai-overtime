@@ -23,6 +23,7 @@ class Views:
 
     def job_view(self, j):
         result = omit(j, "changes", "templates", "instruction", "payer", "cycles", "requested_worker")
+        result["blocked_repairs"] = self.active_blocks(j)
         if time_of(j["created_at"]) <= self.now-timedelta(days=180):
             result["amount_usd"] = None
         return result

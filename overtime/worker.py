@@ -31,7 +31,7 @@ SESSION_IMAGE = "ai-overtime-session:1.0.0"
 RUNNER_INPUT = (
     "job_id", "repo_id", "attempt_id", "epoch", "run_id", "phase", "session_id",
     "base_sha", "change_id", "module", "kind", "repair_count", "scenario",
-    "enabled_steps", "prompt", "revision_id", "candidate_sha", "previous_sha", "reason",
+    "enabled_steps", "profile_digest", "prompt", "revision_id", "candidate_sha", "previous_sha", "reason",
 )
 
 
@@ -76,6 +76,11 @@ def write_json(path, data):
             f.flush()
             os.fsync(f.fileno())
             os.replace(tmp, path)
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
         finally:
             tmp.unlink(missing_ok=True)
 
@@ -248,6 +253,8 @@ class Worker:
         public = {k: state[k] for k in ("subject", "worker_id", "name", "server", "version",
                   "status", "updated_at", "update_status", "auth_blocked") if k in state}
         public.setdefault("status", "UNREGISTERED")
+        if state.get("unknown") or state.get("outcome") or any(self.root.glob("settle-*.json")):
+            public["reconciliation_pending"] = True
         if (self.root / "revoke").exists():
             public["status"] = "REVOKE_PENDING"
         elif (self.root / "pause").exists():
@@ -301,8 +308,15 @@ class Worker:
             except RequestError as exc:
                 if exc.status != 401 and exc.code not in ("DEVICE_REVOKED", "REVOKED"):
                     raise
+            # The central service now restricts this device token to its original
+            # accounting records. Never load it as a registered device again.
+            pending = self.state.get("unknown") or self.state.get("outcome")
+            if pending:
+                fields = ("server", "device_token", "subject", "unknown", "outcome")
+                write_json(self.root / ("settle-" + pending["call_id"] + ".json"),
+                           {k: self.state[k] for k in fields if k in self.state})
             self.client.token = None
-            self.state = {}
+            self.state = {"server": self.server}
             self._record("REVOKED")
             pause.unlink(missing_ok=True)
             revoke.unlink(missing_ok=True)
@@ -380,6 +394,8 @@ class Worker:
         self.interval = max(1, min(30, int(hb.get("heartbeat_seconds", 30))))
         self.next_heartbeat = self.now() + self.interval
         self.hb = hb
+        if getattr(self, "on_startup", None):
+            self.on_startup(hb)
         return hb
 
     def now(self):
@@ -456,42 +472,81 @@ class Worker:
             self.next_renew = self.now() + min(self.interval, (self.lease_until - self.now()) / 2)
             self._check_lease()
 
+    def _deliver(self, pending):
+        _, reply = self.client.post("/calls/" + pending["call_id"] + "/outcome",
+                                    pending["data"], key=pending["key"])
+        if reply.get("state") != pending["data"]["state"]:
+            raise RequestError("OUTCOME_UNKNOWN")
+        if reply["state"] in ("ended", "unsent"):
+            self.ledger.confirm(pending["call_id"])
+
     def _report_outcome(self):
         pending = self.state.get("outcome")
         if pending:
-            self.client.post("/calls/" + pending["call_id"] + "/outcome",
-                             pending["data"], key=pending["key"])
+            self._deliver(pending)
             self.state.pop("outcome")
+            if pending["data"]["state"] in ("ended", "unsent"):
+                self.state.pop("unknown", None)
             self._save()
 
-    def reconcile(self):
-        """Look up only this device's last ambiguous operation. Never replay it."""
-        with self._locked():
-            if not self.client.token or (self.root / "revoke").exists():
-                raise RequestError("UNREGISTERED")
-            self._report_outcome()
-            pending = self.state.get("unknown")
-            if not pending:
-                return "NO_PENDING_CALL"
-            call_id = pending["call_id"]
-            _, current = self.client.get("/calls/" + call_id)
-            if current.get("state") not in ("ended", "unsent"):
-                if pending.get("unsent"):
-                    proof = dict(state="unsent", amount_usd=None, receipt_ref=None)
-                else:
-                    proof = self.ledger.receipt(self.state["subject"], pending["period_id"], call_id)
-                if proof is None:
-                    return "OUTCOME_UNKNOWN"
-                self.client.post("/calls/" + call_id + "/outcome",
-                                 {**pending["binding"], **proof}, key=pending["key"])
-            self.state.pop("unknown")
-            return self._record("RECONCILED")
+    def _settle(self, record):
+        receipt = record.get("outcome")
+        if receipt:
+            self._deliver(receipt)
+            if receipt["data"]["state"] in ("ended", "unsent"):
+                return True
+        pending = record["unknown"]
+        call_id = pending["call_id"]
+        path = "/calls/" + call_id
+        if pending.get("unsent"):
+            proof = dict(state="unsent", amount_usd=None, receipt_ref=None)
+        else:
+            _, current = self.client.get(path)
+            if current.get("state") in ("ended", "unsent"):
+                self.ledger.confirm(call_id)
+                return True
+            proof = self.ledger.receipt(record["subject"], pending["period_id"], call_id)
+            if proof is None:
+                return False
+        if proof["state"] == "unsent" and pending.get("attempt_id"):
+            # This also fences a delayed permit request that never reached the
+            # server. A 404 alone would not establish that it cannot arrive.
+            _, reply = self.client.post(path + "/unsent",
+                                        dict(pending["binding"], attempt_id=pending["attempt_id"]),
+                                        key=pending["key"])
+            if reply.get("state") != "unsent":
+                return False
+            self.ledger.confirm(call_id)
+        else:
+            self._deliver(dict(call_id=call_id, key=pending["key"],
+                               data={**pending["binding"], **proof}))
+        return True
 
-    def _ambiguous(self, call_id, unsent=False):
-        self.state["unknown"] = dict(
-            call_id=call_id, key=uuid.uuid4().hex, unsent=unsent, period_id=self.task["period_id"],
-            binding={k: self.task[k] for k in ("generation", "epoch", "run_id")})
-        self._save()
+    def reconcile(self):
+        """Resolve one operation without ever replaying a model call or renewing DPS."""
+        with self._locked():
+            if (self.root / "revoke").exists():
+                raise RequestError("REVOKE_PENDING")
+            if self.state.get("unknown") or self.state.get("outcome"):
+                if not self._settle(self.state):
+                    return "OUTCOME_UNKNOWN"
+                self.state.pop("unknown", None)
+                self.state.pop("outcome", None)
+                return self._record("RECONCILED")
+            archived = next(self.root.glob("settle-*.json"), None)
+            if archived is None:
+                return "NO_PENDING_CALL"
+            record = read_json(archived)
+            if record["server"] != self.server:
+                raise RequestError("SERVER_MISMATCH")
+            self.client.token = record["device_token"]
+            try:
+                if not self._settle(record):
+                    return "OUTCOME_UNKNOWN"
+                archived.unlink()
+                return "RECONCILED"
+            finally:
+                self.client.token = self.state.get("device_token")
 
     def _call(self):
         self._poll()
@@ -501,21 +556,32 @@ class Worker:
         if not cost or cost > self.balance:
             raise RequestError("NO_BALANCE")
         call_id = uuid.uuid5(uuid.NAMESPACE_URL, "ai-overtime/" + self.task["run_id"]).hex
+        # Save the intent before the first network write, never the permit itself.
+        binding = {k: self.task[k] for k in ("generation", "epoch", "run_id")}
+        pending = self.state["unknown"] = dict(
+            call_id=call_id, key=uuid.uuid4().hex, unsent=True, period_id=self.task["period_id"],
+            attempt_id=self.task["attempt_id"], binding=binding)
+        self._save()
         try:
             status, permit = self._bound("/attempts/{id}/calls", dict(
                 call_id=call_id, snapshot_id=self.snapshot,
                 model=self.task["model"], max_cost_usd=money(cost),
             ), key=call_id)
         except RequestError as exc:
-            if not exc.status or exc.status >= 500:
-                # No successful reply was observed and this host never invoked the Gateway.
-                self._ambiguous(call_id, unsent=True)
+            if 400 <= exc.status < 500 and exc.status != 408:
+                self.state.pop("unknown")
+                self._save()
             raise
         if status != 201 or permit.get("authorized") is not True:
+            self.state.pop("unknown")
+            self._save()
             raise RequestError("NO_PERMIT")
         # Never persist or replay authorization. Recheck locally after the response.
         outcome = {"state": "unsent", "amount_usd": None, "receipt_ref": None}
         try:
+            self.ledger.prepare(self.state["subject"], pending["period_id"], call_id)
+            pending["unsent"] = False
+            self._save()
             options = self._options()
             reason = self._unavailable(options)
             if reason:
@@ -523,17 +589,23 @@ class Worker:
             self._check_lease()
             if self.now() >= min(timestamp(permit["send_before"]), self.valid_until):
                 raise RequestError("PERMIT_EXPIRED")
+            outcome["state"] = "unknown"
             outcome = self.gateway.send(self.auth, self.state["subject"], self.task["period_id"],
                                         call_id, cost, self.now(), options)
+        except RequestError:
+            # An authorization error may arrive after a debit. Only an intact
+            # ledger entry can prove a non-send once control reached the Gateway.
+            if outcome["state"] == "unknown":
+                proof = self.ledger.receipt(self.state["subject"], pending["period_id"], call_id)
+                if proof and proof["state"] == "unsent":
+                    outcome = proof
+            raise
         except (sqlite3.Error, OSError):
             outcome["state"] = "unknown"
         finally:
             if not self.auth.valid(self.now()):
                 self.state["auth_blocked"] = "AUTH_REQUIRED"
-            data = {k: self.task[k] for k in ("generation", "epoch", "run_id")}
-            if outcome["state"] == "unknown":
-                self._ambiguous(call_id)
-            self.state["outcome"] = dict(call_id=call_id, data={**data, **outcome},
+            self.state["outcome"] = dict(call_id=call_id, data={**binding, **outcome},
                                          key=uuid.uuid4().hex)
             self._save()
             self._report_outcome()
@@ -671,15 +743,18 @@ class Worker:
 
     def _update(self, version):
         from .worker_update import activate
+        if (self.state.get("failed_update") == version
+                and time.time() < self.state.get("update_retry_at", 0)):
+            return
         def probe():
-            hb = self._heartbeat("PREPARING", version, "VERIFIED")
+            hb = self._heartbeat("PREPARING")
             return not hb["stop"] and hb.get("update") == version
         result = activate(self.root, self.version, version, probe)
-        self.state["update_status"] = result
-        if result == "VERIFIED":
-            self.state["version"] = version
+        if result == "STAGED":
+            self.state.update(pending_update=version, update_status="CURRENT")
             self.restart = True
         else:
+            self.state["update_status"] = result
             self._heartbeat("PREPARING")
 
 
@@ -714,6 +789,11 @@ def main():
                 return 0
         worker = Worker(args.state, server=args.server, ledger=args.ledger,
                         system_session=args.system_session, container=args.container)
+        if args.command in ("run", "once"):
+            from .worker_update import startup
+            exit_code = startup(worker)
+            if exit_code is not None:
+                return exit_code
         if args.command == "register":
             code = getpass.getpass("一次性註冊碼：") if sys.stdin.isatty() else sys.stdin.readline()
             result = worker.register(code.strip(), args.subject, args.name, consent=args.consent)

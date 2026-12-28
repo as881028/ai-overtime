@@ -25,6 +25,7 @@ class Workflow:
             if old["repo_id"] != rid:
                 continue
             if old["kind"] == kind == "scan":
+                require(not chain, "已有進行中的掃描，請在完成後重開")
                 return old["job_id"]
             if mr and old.get("mr_id") == mr["id"]:
                 raise Problem("PENDING", "此 MR 已有待辦請求")
@@ -43,7 +44,7 @@ class Workflow:
                  enabled_steps=repo["enabled_steps"][:], config_version=repo["config_version"],
                  templates=phases, scenario=repo["scenario"], model=self.settings["model"],
                  mr_id=mr["id"] if mr else None, previous_sha=mr["head_sha"] if mr else "",
-                 repair_count=0, repair_chain_id=None, amount_usd="0.00",
+                 repair_count=0, repair_chain_id=None, blocked_repairs=[], amount_usd="0.00",
                  checkpoint_id=None, deadline=cycle["deadline"], retries=0)
         if mr:
             j["enabled_steps"] = mr["enabled_steps"][:]
@@ -61,7 +62,7 @@ class Workflow:
                 continue
             previous = self.db["issues"].get(key)
             if previous and previous["blocked"] and kind != "review":
-                j["repair_chain_id"] = previous["repair_chain_id"]
+                self.record_block(j, previous, module)
                 self.event("修復已耗盡，等待管理員重開 " + module, j, "warning")
                 continue
             cid = mr["id"] if mr else uid("change")
@@ -71,10 +72,14 @@ class Workflow:
             if kind == "review":
                 c.update(candidate_sha=mr["head_sha"], revision_id=mr["revision_id"])
             j["changes"].append(c)
+        require(not chain or len(j["changes"]) == 1, "該問題已不在目前的可執行範圍")
         phase = {"review": "REVIEW", "revise": "OPTIMIZE"}.get(kind, "ANALYZE")
         if j["changes"]:
             j["module"] = j["changes"][0]["module"]
-            self.set_phase(j, phase)
+            if phase == "OPTIMIZE":
+                self.begin_edit(j)
+            else:
+                self.set_phase(j, phase)
         else:
             self.set_phase(j, phase, "COMPLETED", "所有範圍已處理或等待人工核對")
         return jid
@@ -88,7 +93,16 @@ class Workflow:
         cycle = self.db["cycles"].get(current)
         if not cycle:
             cycle = self.new_cycle(current, start, "scheduled", "scheduler")
-        if cycle.get("triggered") or self.ts >= cycle["deadline"]:
+        if self.ts >= cycle["deadline"]:
+            return
+        if cycle.get("triggered"):
+            # A prior cycle can still be settling its last call or freezing a
+            # candidate at the first tick. Resume exactly that scan once unlocked.
+            for j in self.active_jobs():
+                if (j["repo_id"] in cycle["scanned"] and j["kind"] == "scan"
+                        and j["deadline"] <= self.ts and current not in j["cycles"]
+                        and not self.locked(j)):
+                    self.continue_scan(j, cycle)
             return
         if any(not p["enabled"] for p in self.db["prompts"].values()):
             return
@@ -105,11 +119,14 @@ class Workflow:
             if active:
                 cycle["scanned"].append(rid)
                 if not self.locked(active) and active["deadline"] <= self.ts:
-                    active.update(cycle_id=current, deadline=cycle["deadline"], requested_worker=None)
-                    active["cycles"].append(current)
-                    self.set_phase(active, active["phase"], reason="跨週接續")
+                    self.continue_scan(active, cycle)
                 continue
             self.queue(r, cycle, "scheduler")
+
+    def continue_scan(self, job, cycle):
+        job.update(cycle_id=cycle["cycle_id"], deadline=cycle["deadline"], requested_worker=None)
+        job["cycles"].append(cycle["cycle_id"])
+        self.set_phase(job, job["phase"], reason="跨週接續")
 
     def current_change(self, j):
         return j["changes"][j["index"]]
@@ -128,12 +145,37 @@ class Workflow:
         c["repair_count"] = j["repair_count"] = len(entry["rounds"])
         return entry
 
+    def begin_edit(self, j):
+        """Continue the same unresolved issue, even when its earlier job was cancelled."""
+        c = self.current_change(j)
+        issue = self.db["issues"].get(c["issue_key"])
+        if not issue or issue["resolved"] or issue["blocked"] or not issue.get("submitted"):
+            return self.set_phase(j, "OPTIMIZE")
+        previous = self.db["jobs"].get(issue["job_id"])
+        saved = next((x for x in previous["changes"] if x["issue_key"] == c["issue_key"]), None) if previous else None
+        if (not saved or not saved.get("patch") or previous["base_sha"] != j["base_sha"]
+                or previous["previous_sha"] != j["previous_sha"]
+                or previous["enabled_steps"] != j["enabled_steps"]):
+            issue.update(blocked=True, reason="舊候選已過期或條件改變，請核對後重開")
+            self.record_block(j, issue, c["module"])
+            return self.next_change(j, "FAILED", issue["reason"])
+        self.ensure_chain(j, c)
+        c.update(patch=saved["patch"], summary=saved["summary"], producer=saved["producer"],
+                 round_id=saved.get("round_id"), revision_id=uid("rev"))
+        if previous["phase"] == "REPAIR" and saved.get("failure"):
+            c.update(needs_round=saved.get("needs_round", False), failure=saved["failure"])
+            self.set_phase(j, "REPAIR", reason=c["failure"])
+        else:
+            self.operation(j, "FREEZE")
+
     def next_change(self, j, state, reason):
         c = self.current_change(j)
         c.update(state=state, summary=reason)
         issue = self.db["issues"].get(c["issue_key"])
         if issue and state == "PUBLISHED":
             issue["resolved"] = True
+        elif issue and issue["job_id"] == j["job_id"] and state in ("FAILED", "SKIPPED"):
+            issue["submitted"] = False
         self.event(c["module"] + " · " + reason, j, "error" if state == "FAILED" else "info")
         j.update(index=j["index"]+1, checkpoint_id=None, retries=0)
         if j.get("cancel_pending"):
@@ -146,14 +188,23 @@ class Workflow:
                            f'完成 {len(j["changes"])} 個項目，{len(failed)} 個未通過')
             return
         j.update(module=self.current_change(j)["module"], repair_count=0)
-        self.set_phase(j, "OPTIMIZE")
+        self.begin_edit(j)
+
+    def record_block(self, job, issue, module):
+        job["repair_chain_id"] = issue["repair_chain_id"]
+        job.setdefault("blocked_repairs", []).append(dict(module=module,
+            repair_chain_id=issue["repair_chain_id"], reason=issue.get("reason", "修復已耗盡")))
+
+    def active_blocks(self, job):
+        blocked = {i["repair_chain_id"] for i in self.db["issues"].values() if i["blocked"]}
+        return [b for b in job.get("blocked_repairs", []) if b["repair_chain_id"] in blocked]
 
     def failure(self, j, reason):
         c = self.current_change(j)
         issue = self.ensure_chain(j, c)
         if len(issue["rounds"]) >= 3:
-            issue["blocked"] = True
-            j["repair_chain_id"] = issue["repair_chain_id"]
+            issue.update(blocked=True, reason=reason)
+            self.record_block(j, issue, c["module"])
             self.next_change(j, "FAILED", "已修復三次仍失敗 · " + reason)
             return
         # Allocate a round only when a worker actually acquires the repair lease.
@@ -194,7 +245,7 @@ class Workflow:
                 self.set_phase(j, phase, "FAILED", summary)
             else:
                 self.db["repos"][j["repo_id"]]["last_analyzed_sha"] = j["base_sha"]
-                self.set_phase(j, "OPTIMIZE")
+                self.begin_edit(j)
         elif phase == "VERIFY":
             c.update(validation=result["validation"], verify_session=a["session_id"],
                      benchmark=result["benchmark"], summary=summary)
@@ -207,6 +258,7 @@ class Workflow:
             else:
                 self.next_change(j, "SKIPPED", summary)
         elif verdict == "pass":
+            self.db["issues"][c["issue_key"]]["submitted"] = True
             c.update(patch=result["patch"], benchmark=result["benchmark"], summary=summary,
                      revision_id=uid("rev"), candidate_sha="", validation_id="",
                      verify_session=None, verified=None, producer=a["session_id"])
@@ -274,10 +326,14 @@ class Workflow:
         return (result.get("verdict") == "pass" and c["validation_id"] == task["validation_id"]
                 and all(v.get(k) == task[k] and task[k] for k in
                         ("revision_id", "validation_id", "candidate_sha", "base_sha"))
-                and v.get("profile") == runner.PROFILE and v.get("failed") == 0
+                and runner.evidence_ok(task, v, ci=True)
                 and v.get("project_id") == "mock-isolated-ci"
-                and {job["name"] for job in v.get("jobs", [])} == set(REQUIRED_JOBS)
-                and all(job.get("status") == "success" for job in v["jobs"])
+                and isinstance(v.get("jobs"), list) and len(v["jobs"]) == len(REQUIRED_JOBS)
+                and all(isinstance(job, dict) and job.get("name") in REQUIRED_JOBS
+                        and job.get("status") == "success"
+                        and job.get("id") == task["validation_id"] + "-" + job["name"]
+                        for job in v["jobs"])
+                and {job["name"] for job in v["jobs"]} == set(REQUIRED_JOBS)
                 and v.get("pipeline_id") == "pipeline-" + task["validation_id"])
 
     def complete_operation(self, oid, result, error=None):
@@ -285,7 +341,7 @@ class Workflow:
         j = self.db["jobs"][op["job_id"]]
         if op["state"] != "running":
             return
-        if error == "temporary":
+        if error == "temporary" and not (j.get("cancel_pending") and op["action"] != "PUBLISH"):
             op["state"] = "unknown" if op["action"] == "PUBLISH" else (
                 "pending" if op["attempts"] < 3 else "blocked")
             j["reason"] = "外部操作未確認，等待核對"

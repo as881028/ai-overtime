@@ -5,6 +5,7 @@ import secrets
 import sqlite3
 from contextlib import closing
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 
 from .client import RequestError
 
@@ -63,7 +64,7 @@ class MockLedger:
     """
 
     def __init__(self, path):
-        self.path = path
+        self.path = Path(path)
 
     def _open(self):
         os.close(os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600))
@@ -74,6 +75,8 @@ class MockLedger:
                 created INTEGER, PRIMARY KEY(subject, period));
             CREATE TABLE IF NOT EXISTS payments (
                 id TEXT PRIMARY KEY, subject TEXT, period TEXT, cost INTEGER, created INTEGER);
+            CREATE TABLE IF NOT EXISTS pending_debits (
+                id TEXT PRIMARY KEY, subject TEXT, period TEXT, charged INTEGER NOT NULL);
         """)
         return db
 
@@ -84,12 +87,23 @@ class MockLedger:
         initial = cents(options.get("remaining_usd", "500.00"))
         with closing(self._open()) as db, db:
             cutoff = now - 180 * 86400
-            db.execute("DELETE FROM payments WHERE created < ?", (cutoff,))
+            db.execute("""DELETE FROM payments WHERE created < ?
+                          AND id NOT IN (SELECT id FROM pending_debits)""", (cutoff,))
             db.execute("DELETE FROM accounts WHERE created < ? AND period != ?", (cutoff, period))
             db.execute("INSERT OR IGNORE INTO accounts VALUES (?,?,?,?)",
                        (subject, period, initial, now))
             return db.execute("SELECT balance FROM accounts WHERE subject=? AND period=?",
                               (subject, period)).fetchone()[0]
+
+    def prepare(self, subject, period, call_id):
+        """A missing payment is evidence only with the original durable marker."""
+        with closing(self._open()) as db, db:
+            db.execute("INSERT INTO pending_debits VALUES (?,?,?,0)", (call_id, subject, period))
+
+    def confirm(self, call_id):
+        if self.path.is_file():
+            with closing(self._open()) as db, db:
+                db.execute("DELETE FROM pending_debits WHERE id=?", (call_id,))
 
     def debit(self, subject, period, call_id, cost, now):
         if not 0 < cost <= 50000:
@@ -104,13 +118,21 @@ class MockLedger:
             if not changed:
                 raise RequestError("NO_BALANCE")
             db.execute("INSERT INTO payments VALUES (?,?,?,?,?)", (call_id, subject, period, cost, now))
+            db.execute("UPDATE pending_debits SET charged=1 WHERE id=?", (call_id,))
 
     def receipt(self, subject, period, call_id):
+        if not self.path.is_file():
+            return None
         with closing(self._open()) as db:
+            db.execute("BEGIN")
             row = db.execute("SELECT cost FROM payments WHERE subject=? AND period=? AND id=?",
                              (subject, period, call_id)).fetchone()
             if row:
                 return dict(state="ended", receipt_ref="mock-" + call_id, amount_usd=money(row[0]))
+            if db.execute("""SELECT 1 FROM pending_debits
+                             WHERE subject=? AND period=? AND id=? AND charged=0""",
+                          (subject, period, call_id)).fetchone():
+                return dict(state="unsent", receipt_ref=None, amount_usd=None)
 
 
 class MockGateway:

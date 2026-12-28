@@ -221,6 +221,206 @@ class CentralTests(unittest.TestCase):
         self.assertEqual(repaired["job"]["repair_count"],1)
         self.assertEqual(len(self.state()["mrs"]),1)
 
+    def test_reopen_a_failed_revision_on_same_mr_only(self):
+        w = self.worker()
+        self.select()
+        self.drain(w, self.start())
+        mr = self.state()["mrs"][0]
+        self.select(scenario="broken")
+        jid = self.start(action="revise", mr_id=mr["id"], expected_head_sha=mr["head_sha"],
+                         reason="試算失敗路徑")
+        self.assertEqual(self.drain(w, jid)["job"]["repair_count"], 3)
+        self.select(scenario="normal")
+        retried = self.start(action="reopen", job_id=jid, reason="已核對失敗原因")
+        self.assertEqual(self.worker("other").step(), "IDLE")
+        self.assertEqual(self.drain(w, retried)["job"]["state"], "COMPLETED")
+        current = self.state()["mrs"]
+        self.assertEqual([r["iid"] for r in current], [mr["iid"]])
+        self.assertNotEqual(current[0]["head_sha"], mr["head_sha"])
+
+    def test_reopen_is_scoped_to_one_exhausted_module(self):
+        w = self.worker()
+        steps = ["MEMORY", "BUG_FIX"]
+        self.select(scenario="broken", enabled_steps=steps)
+        jid = self.start()
+        job = self.drain(w, jid, 24)["job"]
+        self.assertEqual(len(job["blocked_repairs"]), 2)
+        self.select(enabled_steps=steps, scenario="normal")
+        with self.assertRaises(Problem):
+            self.start(action="reopen", job_id=jid, reason="未指定模組")
+        for entry in job["blocked_repairs"]:
+            body = dict(action="reopen", job_id=jid, mode="now", reason="逐項核對",
+                        repair_chain_id=entry["repair_chain_id"])
+            p = self.api("/action-previews", body)
+            path = "/repair-chains/"+body["repair_chain_id"]+"/reopen"
+            response = self.api(path, dict(body, preview_id=p["preview_id"]))
+            result = self.drain(w, response["job_ids"][0])
+            self.assertEqual([c["module"] for c in result["changes"]], [entry["module"]])
+            with self.assertRaises(Problem):
+                self.api("/action-previews", body)
+        self.assertEqual(len(self.state()["mrs"]), 2)
+
+    def test_cancellation_during_temporary_ci_error_finishes_job(self):
+        w = self.worker()
+        self.select()
+        jid = self.start()
+        w.step()
+        w.step()
+        self.app.tick()
+        w.step()
+        def interrupted(task):
+            self.api("/controls", dict(scope="job", action="cancel", target_id=jid))
+            raise OSError()
+        self.app.lab.ci = interrupted
+        self.app.tick()
+        self.assertEqual(self.api("/jobs/"+jid)["job"]["state"], "CANCELLED")
+        self.assertFalse(self.app.tick())
+        self.assertFalse(self.state()["mrs"])
+
+    def test_unsent_proof_excludes_late_authorization(self):
+        self.select()
+        self.start()
+        w = self.worker()
+        task = self.claim(w, self.snapshot(w))[1]
+        call_id = key()
+        denied = "/calls/" + call_id + "/unsent"
+        self.assertEqual(w.client.post(denied, task)[1]["state"], "unsent")
+        permit = "/attempts/" + task["attempt_id"] + "/calls"
+        payload = dict(task, call_id=call_id, max_cost_usd="1.00")
+        self.assertFalse(w.client.post(permit, payload)[1]["authorized"])
+        self.assertFalse(self.state()["operations"])
+
+    def test_revoked_can_only_settle_own_receipt(self):
+        self.select()
+        self.start()
+        w = self.worker()
+        other = self.worker("other")
+        task = self.claim(w, self.snapshot(w))[1]
+        call_id = key()
+        path = "/attempts/" + task["attempt_id"] + "/calls"
+        w.client.post(path, dict(task, call_id=call_id, max_cost_usd="1.00"))
+        w.client.post("/workers/self/revoke", {})
+        with self.assertRaises(Problem):
+            self.app.request("POST", "/workers/heartbeat", {}, token=w.client.token, key=key())
+        lookup = "/calls/"+call_id
+        with self.assertRaises(Problem):
+            self.app.request("GET", lookup, token=other.client.token)
+        self.assertEqual(w.client.get(lookup)[1]["state"], "inflight")
+        data = dict(task, state="ended", receipt_ref=key(), amount_usd="1.00")
+        w.client.post(lookup+"/outcome", data)
+        self.assertEqual(w.client.get(lookup)[1]["state"], "ended")
+        self.assertEqual(self.state()["jobs"][0]["amount_usd"], "1.00")
+        self.assertEqual(other.step(), "QUEUED")
+
+    def test_scheduled_revision_requires_trigger(self):
+        self.select()
+        w = self.worker()
+        self.drain(w, self.start())
+        mr = self.state()["mrs"][0]
+        self.start(action="revise", mr_id=mr["id"], expected_head_sha=mr["head_sha"],
+                   reason="預約下次修改", mode="scheduled")
+        self.api("/settings", dict(version=1, enabled=False), "PATCH")
+        self.now += timedelta(minutes=2)
+        self.app.tick()
+        self.assertEqual(self.worker("guest").step(), "IDLE")
+        self.api("/settings", dict(version=2, enabled=True), "PATCH")
+        self.app.tick()
+        self.assertEqual(self.worker("next").step(), "WAITING")
+
+    def test_failed_verification_cannot_claim_success(self):
+        self.select()
+        w = self.worker()
+        jid = self.start()
+        w.step()
+        w.step()
+        self.app.tick()
+        original = w.runner
+        def corrupt(*args):
+            result = original(*args)
+            result["validation"].update(checks={"skipped": False}, passed=1, failed=0)
+            return result
+        w.runner = corrupt
+        w.step()
+        while self.app.tick():
+            pass
+        self.assertFalse(self.state()["mrs"])
+        self.assertNotEqual(self.api("/jobs/"+jid)["job"]["state"], "COMPLETED")
+
+    def test_completed_checkpoint_before_user_activity_is_not_charged_again(self):
+        self.select()
+        w = self.worker()
+        jid = self.start()
+        w.step()
+        original = w.runner
+        def become_active(*args):
+            result = original(*args)
+            w.mocks["idle"] = False
+            return result
+        w.runner = become_active
+        self.assertEqual(w.step(), "ACTIVE")
+        self.app.tick()
+        done = self.drain(self.worker("second"), jid)
+        self.assertEqual(done["job"]["amount_usd"], "3.00")
+        self.assertCountEqual([a["phase"] for a in done["attempts"]], ["ANALYZE","OPTIMIZE","VERIFY"])
+
+    def test_resume_after_stop_keeps_submitted_repair(self):
+        self.select(scenario="repair")
+        w = self.worker()
+        jid = self.start()
+        w.step()
+        w.step()
+        self.app.tick()
+        w.step()
+        self.assertEqual(w.step(), "WAITING")
+        pending = self.api("/jobs/"+jid)
+        self.assertEqual(pending["job"]["phase"], "FREEZE")
+        stop = self.api("/controls", dict(scope="global", action="stop", target_id="*"))
+        self.assertFalse(self.app.tick())
+        self.api("/controls", dict(scope="global", action="resume", target_id="*",
+                     generation=self.state()["generation"], expected_stop_id=stop["stop_id"],
+                     expected_control_version=stop["control_version"]))
+        self.app.tick()
+        self.assertEqual(self.api("/jobs/"+jid)["job"]["phase"], "VERIFY")
+        result = self.drain(w, jid)
+        self.assertEqual(sum(a["phase"] == "REPAIR" for a in result["attempts"]), 1)
+        self.assertEqual(len(self.state()["mrs"]), 1)
+
+    def test_new_cycle_after_unfinished_freeze_resumes_same_scan(self):
+        self.select()
+        self.now += timedelta(minutes=1)
+        self.app.tick()
+        jid = self.state()["jobs"][0]["job_id"]
+        w = self.worker("alice")
+        w.step()
+        w.step()
+        self.now += timedelta(days=7)
+        self.app.tick()
+        self.sign_in()
+        self.app.tick()
+        self.assertEqual(self.worker("bob").step(), "WAITING")
+        while self.app.tick():
+            pass
+        self.assertEqual([j["job_id"] for j in self.state()["jobs"]], [jid])
+        self.assertEqual(len(self.state()["mrs"]), 1)
+
+    def test_cancel_then_rescan_cannot_edit_a_submitted_round_again(self):
+        self.select(scenario="repair")
+        first = self.start()
+        w = self.worker()
+        w.step()
+        w.step()
+        self.app.tick()
+        w.step()
+        self.assertEqual(w.step(), "WAITING")
+        self.api("/controls", dict(scope="job", target_id=first, action="cancel"))
+        again = self.start()
+        result = self.drain(w, again)
+        self.assertEqual(result["job"]["state"], "COMPLETED")
+        self.assertEqual(result["job"]["repair_count"], 1)
+        self.assertCountEqual([a["phase"] for a in result["attempts"]], ["ANALYZE", "VERIFY"])
+        first_repair = next(a for a in self.api("/jobs/"+first)["attempts"] if a["phase"]=="REPAIR")
+        self.assertTrue(first_repair["round_id"])
+
     def test_unsafe_candidate_cannot_reach_gitlab(self):
         w = self.worker()
         self.select(scenario="unsafe")
@@ -289,7 +489,7 @@ class CentralTests(unittest.TestCase):
         class Unsafe(Catalog):
             def pages(self):
                 for page in super().pages():
-                    yield [dict(p, isolated=False) for p in page]
+                    yield [{k:v for k,v in p.items() if k not in ("isolated","exclusive_source")} for p in page]
         self.app.catalog = Unsafe()
         self.api("/repos/sync", {})
         self.app.tick()

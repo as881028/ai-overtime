@@ -33,8 +33,10 @@ class Service(Context, Management, Workflow, Dispatch, Views):
             return self.claim(w, data)
         if path in ("/workers/self/pause", "/workers/self/resume", "/workers/self/revoke"):
             return self.self_control(w, path.rsplit("/",1)[1], data)
-        matched = re.fullmatch("/calls/([^/]+)/outcome", path)
+        matched = re.fullmatch("/calls/([^/]+)/(outcome|unsent)", path)
         if matched:
+            if matched[2] == "unsent":
+                return self.unsent(w, matched[1], data)
             return self.outcome(w, matched[1], data)
         matched = re.fullmatch("/(leases|attempts)/([^/]+)/(renew|calls|checkpoints|result|release)", path)
         require(matched, "僅可操作本人裝置", "FORBIDDEN", 403)
@@ -51,6 +53,11 @@ class Service(Context, Management, Workflow, Dispatch, Views):
             return self.finish(j, a, data)
         # Bounded infrastructure retries; an interrupted session cannot drain a whole week.
         code = data.get("reason")
+        if code in ("ACTIVE", "PAUSED") and data.get("checkpoint_id"):
+            # A complete result was already uploaded before the employee returned.
+            # Use the exact same evidence checks as an explicit result submission.
+            return self.finish(j, a, dict(checkpoint_id=data["checkpoint_id"],
+                                          session_id=a["session_id"], revision_id=a["revision_id"]))
         if code in ("RUNNER_ERROR", "RUNNER_TIMEOUT", "INVALID_RESPONSE", "CHECKPOINT_CORRUPT", "ERROR"):
             j["retries"] += 1
             if j["retries"] > 2:
@@ -208,7 +215,9 @@ class App:
                 record = tx["devices"].get(digest(token))
                 require(record, "裝置身分失效", "UNAUTHORIZED", 401)
                 w = tx["workers"][record["worker_id"]]
-                require(not w["revoked"], "已撤銷", "DEVICE_REVOKED", 403)
+                settling = ((method == "GET" and re.fullmatch("/calls/[^/]+", path)) or
+                            (method == "POST" and re.fullmatch("/calls/[^/]+/(outcome|unsent)", path)))
+                require(not w["revoked"] or settling, "已撤銷", "DEVICE_REVOKED", 403)
                 actor = w["worker_id"]
             else:
                 auth = tx["sessions"].get(digest(session))

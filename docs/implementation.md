@@ -23,6 +23,13 @@
 
 選用 Python 3.9 以上與原生 JavaScript，讓中央、Worker 和範例共用一套可在離線環境執行的測試。沒有前端建置步驟。公司端介面皆未連線，沒有切換成真實扣款的開關。
 
+## 中斷與恢復
+
+- **扣款前後斷線**　Worker 在請求前保存呼叫編號及執行綁定。用原機的 `reconcile` 核對本機模擬帳本。中央在核對完成前不重派同專案或同帳號。已撤銷裝置只保留本人舊呼叫的查詢及結算權，無法領工、取得新核可或交付。這條模擬路徑不用員工的模型憑證。
+- **員工開始使用電腦**　若已完整上傳同一次執行的結果，中央以相同的驗收條件處理。凍結前急停會保留已交付的候選。下一輪到來時若舊單仍在結算，完成後才接續同一張單。
+- **修復失敗**　每個問題有自己的修復鏈。第三次仍失敗時，在工作詳情選擇模組，填寫理由並確認新預覽。同一版 MR 的退回修改必須沿用原編號，立即重開仍由管理員本人負擔。
+- **無法確認驗證或發佈**　必要測試、驗收設定摘要、來源保護或隔離條件不符時不會開 MR。外部寫入結果不明時，待查回原本的 Git 與 MR 收據再處理。請勿重建同一成果。
+
 ## 重跑測試
 
 ```sh
@@ -55,7 +62,7 @@ OVERTIME_ADMIN_PASSWORD="$(sed -n 's/^OVERTIME_ADMIN_PASSWORD=//p' .env)" \
 | 案例 | 可重播入口 | 觀察重點 |
 |---|---|---|
 | T01–T05、T15、T41–T42 | [中央](../tests/test_central.py)、[瀏覽器](../tests/browser/smoke.cjs) | 同步、權限、重複領取、預覽與停止版本、模板 |
-| T06–T14、T28、T30–T31、T37–T38 | [Worker](../tests/test_worker.py)、[交接](../tests/test_handoff.py)、[中央](../tests/test_central.py) | 模擬認證、失聯、扣款、時鐘、交接、失效執行權、更新 |
+| T06–T14、T28、T30–T31、T37–T38 | [Worker](../tests/test_worker.py)、[更新](../tests/test_update.py)、[交接](../tests/test_handoff.py)、[中央](../tests/test_central.py) | 模擬認證、失聯、扣款、時鐘、交接、失效執行權、更新 |
 | T16–T26、T32–T33、T36、T39–T40、T44–T45 | [Git 與 CI](../tests/test_lab.py)、[中央](../tests/test_central.py)、[順序模型](../tests/test_architecture.py) | 操作真實 Git、失敗候選、修復上限、同版證據、MR 更新與競爭 |
 | T27、T29、T34–T35、T43 | [備份](../tests/test_backup.py)、[中央](../tests/test_central.py)、[瀏覽器](../tests/browser/smoke.cjs) | 對帳、還原、撤銷、清除及彙總隱私 |
 

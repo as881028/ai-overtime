@@ -26,6 +26,9 @@ class Management:
         self.meta["sync_error"] = False
         visible = set()
         for p in projects:
+            # A full inventory is authoritative. Missing policy flags revoke prior trust.
+            p = {**p, **{flag: p.get(flag) is True
+                         for flag in ("isolated", "exclusive_source", "available")}}
             rid = identifier(p["repo_id"])
             visible.add(rid)
             prior = self.db["repos"].get(rid)
@@ -91,7 +94,8 @@ class Management:
         s["near_usd"] = usd(money(data.get("near_usd", s["near_usd"])))
         s["model"] = data.get("model", s["model"])
         require(s["model"] in ("mock-fast", "mock-deep"), "尚未核准的模型")
-        s["worker_version"] = identifier(data["worker_version"]) if data.get("worker_version") else ""
+        if "worker_version" in data:
+            s["worker_version"] = identifier(data["worker_version"]) if data["worker_version"] else ""
         s["version"] += 1
         self.event("更新部門排程與執行設定")
         return 200, s
@@ -159,12 +163,10 @@ class Management:
                     if j.get("attempt_id"):
                         self.release(j, "管理員停止，須重新領工")
                     op = self.db["operations"].get(j.get("operation_id"))
-                    if op and op["state"] == "pending":
+                    if op and op["state"] == "pending" and op["action"] != "FREEZE":
                         op["state"] = "invalidated"
                         j.update(operation_id=None, checkpoint_id=None)
-                        self.set_phase(j, "VERIFY" if op["action"] != "FREEZE" else (
-                            "REPAIR" if self.current_change(j)["repair_count"] else "OPTIMIZE"),
-                                       reason="停止後需重新驗證")
+                        self.set_phase(j, "VERIFY", reason="停止後需重新驗證")
         self.meta["control_version"] += 1
         self.event(f"{scope} {target} · {action}", actor=actor)
         return 200, dict(control_version=self.meta["control_version"],
@@ -192,11 +194,24 @@ class Management:
             if mode == "now":
                 require(any(w["subject"] == actor and not w["revoked"] and self.recent(w)
                             for w in self.db["workers"].values()), "本人裝置未註冊或離線，不會借用同事額度")
+        repair_id, original_mr = None, None
         if action in ("rerun", "reopen"):
             old = must(self.db["jobs"], data["job_id"])
-            require(old["state"] in FINAL and old["kind"] == "scan", "僅已結束的一般掃描可重跑")
+            require(old["state"] in FINAL and (old["kind"] == "scan" or
+                    (action == "reopen" and old["kind"] == "revise")), "工作無法重跑")
             rid = old["repo_id"]
             require(action == "reopen" or not old["repair_chain_id"], "修復已耗盡，請明確重開")
+            if action == "reopen":
+                blocks = self.active_blocks(old)
+                repair_id = data.get("repair_chain_id") or (
+                    blocks[0]["repair_chain_id"] if len(blocks) == 1 else None)
+                require(any(b["repair_chain_id"] == repair_id for b in blocks), "請指定尚未重開的問題")
+                if old["mr_id"]:
+                    original_mr = must(self.db["mrs"], old["mr_id"])
+                    require(original_mr["state"] == "opened" and
+                            original_mr["head_sha"] == old["previous_sha"], "原 MR 已改變")
+                    require(any(w["subject"] == actor and not w["revoked"] and self.recent(w)
+                                for w in self.db["workers"].values()), "請先登記本人的裝置")
         candidates = [must(self.db["repos"], rid)] if rid else self.db["repos"].values()
         targets = {r["repo_id"]:r["config_version"] for r in candidates
                    if r["selected"] and r["available"] and r["enabled_steps"]}
@@ -208,10 +223,11 @@ class Management:
         require(end > start, "接近週期重置，停止付費操作")
         expiry = min(self.now + timedelta(minutes=3), start if scheduled else end)
         pid = uid("preview")
-        payer = actor if action in ("review", "revise") and not scheduled else (
+        payer = actor if (action in ("review", "revise") or original_mr) and not scheduled else (
             worker["subject"] if data.get("worker_id") else "依各工作機本人當週額度配對")
         visible = dict(preview_id=pid, payer=payer, period_id=billing(start)[0],
-                       deadline=iso(end), expires_at=iso(expiry), cycle_id=cid, scope=list(targets))
+                       deadline=iso(end), expires_at=iso(expiry), cycle_id=cid, scope=list(targets),
+                       repair_chain_id=repair_id, original_head=original_mr["head_sha"] if original_mr else None)
         self.db["previews"][pid] = dict(**visible, actor=actor, payload=data, targets=targets,
             version=self.meta["control_version"], generation=self.meta["generation"],
             settings_version=self.settings["version"], start=iso(start))
@@ -227,8 +243,8 @@ class Management:
         if action in ("review", "revise"):
             expected = "/merge-requests/" + body["mr_id"] + "/" + action
         elif action == "reopen":
-            require(old and old["repair_chain_id"], "缺少原修復鏈")
-            expected = "/repair-chains/" + old["repair_chain_id"] + "/reopen"
+            require(old and p["repair_chain_id"], "缺少原修復鏈")
+            expected = "/repair-chains/" + p["repair_chain_id"] + "/reopen"
         require(route == expected, "請求動作不符")
         if "job_ids" in p:
             return 200, dict(job_ids=p["job_ids"])
@@ -246,16 +262,20 @@ class Management:
             require(mr["state"] == "opened" and mr["head_sha"] == body.get("expected_head_sha"))
         if action == "reopen":
             field(body.get("reason"), 1500)
+            if old["mr_id"]:
+                mr = must(self.db["mrs"], old["mr_id"])
+                require(mr["state"] == "opened" and mr["head_sha"] == p["original_head"], "原 MR 已改變")
             chain = next((e for e in self.db["issues"].values()
-                          if e["repair_chain_id"] == old["repair_chain_id"] and e["blocked"]), None)
+                          if e["repair_chain_id"] == p["repair_chain_id"] and e["blocked"]), None)
             require(chain, "這條修復鏈已重新開啟")
-            chain.update(blocked=False, previous_chain_id=chain["repair_chain_id"],
+            chain.update(blocked=False, submitted=False, previous_chain_id=chain["repair_chain_id"],
                          repair_chain_id=uid("fix"), rounds=[])
         ids = []
         for rid, version in p["targets"].items():
             repo = self.db["repos"][rid]
             require(repo["config_version"] == version, "專案版本已改變")
-            ids.append(self.queue(repo, cycle, actor, action if mr else "scan",
+            kind = "revise" if action == "reopen" and mr else (action if mr else "scan")
+            ids.append(self.queue(repo, cycle, actor, kind,
                        body.get("worker_id"), mr, body.get("reason", ""), chain))
         p["job_ids"] = ids
         return 202, dict(job_ids=ids)

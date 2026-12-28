@@ -26,10 +26,10 @@ python3 -B -m overtime.worker --state "$work/a" run
 | `pause` | 先寫入本機暫停意圖，讓執行中的子程序停止，再通知中央。離線時保留意圖，重連後重試。 |
 | `resume` | 本人解除本機暫停。中央核對世代、停止編號和版本，衝突時重新確認再操作，不會清掉管理員急停。 |
 | `authorize` | 清除失敗的合成認證狀態。再次派工時才驗證，不會反覆要求人工介入。 |
-| `reconcile` | 查詢原呼叫。模擬 Gateway 回覆遺失時，依同一帳號、週期及呼叫編號的帳本收據補報。核可回覆遺失且主機可證明未呼叫 Gateway 時補報未送出。無證據時保持待核對。 |
-| `revoke` | 立即阻擋後續執行，中央確認後移除裝置授權。須取得新碼並由本人重新登記才可恢復。 |
+| `reconcile` | 核對一筆未決操作。即使已重啟或撤銷，也能用原帳本補報該筆收據。無法證明是否扣款時，維持待核對。 |
+| `revoke` | 立即阻擋後續執行，中央確認後撤銷裝置派工權限。須取得新碼並由本人重新登記才可恢復。 |
 
-每個裝置的狀態目錄須為本人所有、權限 0700。程式自行建立的目錄符合此條件。裝置憑證只存在本機 0600 的 `device.json`，請勿分享、備份至 Git 或交給子程序。模擬 DPS 授權只留在主程序記憶體。子程序只接收本階段需要的合成資料，無法指定上游、命令或工作目錄。獨立驗證只取得差異及驗收輸入。
+每個裝置的狀態目錄須為本人所有、權限 0700。程式自行建立的目錄符合此條件。裝置憑證保存在本機 0600 的 `device.json`。撤銷時若仍有未決操作，只在 0600 的 `settle-*.json` 暫留原裝置的對帳資料及已受限的憑證。中央只允許以此核對原裝置的帳務，不能再領單、申請核可或恢復工作。請勿分享狀態檔、放入 Git 或交給子程序。模擬 DPS 授權只留在主程序記憶體。子程序只接收本階段需要的合成資料，無法指定上游、命令或工作目錄。獨立驗證只取得差異及驗收輸入。
 
 ## 重播接力與例外
 
@@ -51,6 +51,14 @@ printf '%s\n' '{"remaining_usd":"2.00","cost_usd":"1.00"}' > "$work/a/mock.json"
 
 控制時間依中央 UTC 心跳與本機單調時鐘推進。待命不查額度。領單前、可正常交還時立即查，工作中每 60 秒一次，接近耗盡時每 15 秒一次。中央決定近耗盡門檻、有效期限與週期。租約、截止、週期或停止狀態不符就停止。中央只有首次 201 核可能觸發模擬扣款。補送收據沿用原操作鍵，永不重送付費呼叫。
 
+### 斷線或當機後核對帳務
+
+若 `status` 顯示 `reconciliation_pending`，請使用原狀態目錄和原帳本執行 `reconcile`。看到 RECONCILED 後再查一次 `status`。若仍有未決操作，繼續逐筆核對。此動作不啟用 DPS、不執行模型，也不會恢復已撤銷的裝置。
+
+- Worker 在申請核可前先保存呼叫編號、週期及執行識別。若核可請求或回覆遺失，且本機確定未呼叫 Gateway，中央會登記「未送出」，拒絕之後才抵達的同筆核可請求。
+- 模擬 Gateway 扣款前會先登記待扣款紀錄。扣款、寫收據、更新該紀錄在同一筆資料庫交易內完成。若中途當機，重啟後可用原帳本證明已扣款或尚未扣款。僅憑缺少收據無法判斷是否扣款。
+- 若顯示 OUTCOME_UNKNOWN，保留原檔案並確認是否使用了正確的 `--ledger`。找不到可信證據時，中央持續封鎖受影響的帳號與專案。收到中央確認後才清除該筆本機待核對紀錄。
+
 每份完整成果送出後，先核對中央回傳的檢查點摘要，再交付該階段。收件結果由中央判定。工作中斷時回報最近完整檢查點，未完成的合成階段須重做。未結呼叫會阻止換機。此版本的合成程式屬固定白名單，差異以整份內容比對，無法執行任意專案或模型輸入的程式。
 
 ## Ubuntu 使用者服務與容器
@@ -71,9 +79,11 @@ systemctl --user enable --now ai-overtime-worker.service
 
 在已核對的新版來源根目錄執行 `python3 -B deploy/worker/install.py --stage 1.0.1`。安裝工具只複製固定清單，建立含版本和逐檔摘要的本機 HMAC 驗證碼，並執行自檢。這是合成信任機制，持有本機測試金鑰者也能簽署，不能證明公司供應鏈來源。請勿用於正式發佈。
 
-中央指定相同版本後，Worker 在無租約時驗證清單、相容版本及完整性，另開新版程序自檢。新版心跳確認後才原子切換 `current`，由 systemd 重新啟動。失敗時保留原版並回報 FAILED 或 REJECTED。可用 `"$HOME/.local/bin/ai-overtime-worker" status` 檢查版本與結果。停止推廣時由管理員清除中央指定版本。子程序映像獨立管理，變更 runner 或 fixtures 時需同步重建核准映像。
+中央指定相同版本後，Worker 在無租約時驗證清單、相容版本及完整性，另開新版程序自檢。UPDATED 表示已準備重啟，`current` 此時仍指向舊版。systemd 會重新啟動服務。手動模式請再次執行 `run` 或 `once`。新版程序啟動並成功送出第一次心跳、確認中央仍同意更新後，才切換 `current` 並記錄 VERIFIED。可用 `"$HOME/.local/bin/ai-overtime-worker" status` 檢查版本與結果。
 
-停用可用 `systemctl --user disable --now ai-overtime-worker.service`。永久移除前執行 `"$HOME/.local/bin/ai-overtime-worker" revoke`，確認結果為 REVOKED，再停用服務。撤銷後無法用原裝置授權補報收據，仍有未決操作時應保留對帳資料。移除 `~/.local/bin/ai-overtime-worker` 及 `~/.config/systemd/user/ai-overtime-worker.service` 並執行 `systemctl --user daemon-reload`。依保存要求處理 `~/.local/state/ai-overtime` 和另行指定的共享假帳本。確認其他測試裝置未使用再清理。
+驗證檔案失敗時回報 REJECTED。若啟動失敗、中央撤回版本或超過 12 秒未收到啟動確認，舊版會繼續執行並回報 FAILED，5 分鐘內不再嘗試啟動同一版本。停止推廣時由管理員清除中央指定版本。子程序映像獨立管理，變更 runner 或 fixtures 時需同步重建核准映像。
+
+停用可用 `systemctl --user disable --now ai-overtime-worker.service`。永久移除前執行 `"$HOME/.local/bin/ai-overtime-worker" revoke`，確認結果為 REVOKED，再停用服務。若仍有未決操作，先執行 `reconcile` 並確認帳務已結清。移除 `~/.local/bin/ai-overtime-worker` 及 `~/.config/systemd/user/ai-overtime-worker.service` 並執行 `systemctl --user daemon-reload`。依保存要求處理 `~/.local/state/ai-overtime` 和另行指定的共享假帳本。確認其他測試裝置未使用再清理。
 
 ## 可重跑驗證
 

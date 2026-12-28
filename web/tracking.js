@@ -39,13 +39,14 @@ export function timeline(events) {
 
 function jobActions(job) {
   if (current(job)) return btn("取消工作", () => control("job", job.job_id, "cancel"), "danger-line", "stop");
-  if (job.kind !== "scan" || job.state !== "FAILED" && !job.repair_chain_id) return mute("此工作已結案");
-  if (job.repair_chain_id || job.repair_count >= 3) {
-    return btn("重開修復", () => reasonDialog("重開修復",
-      `${job.module || repo(job.repo_id)} 已修復 ${job.repair_count} 次。失敗原因：${job.reason || "未提供"}。新請求會保留原始紀錄。`,
-      fields => preview({action: "reopen", job_id: job.job_id, ...fields})),
-    "primary", "undo", {disabled: !job.repair_chain_id});
+  if (job.blocked_repairs?.length) {
+    return actions(job.blocked_repairs.map(entry => btn("重開修復 · " + entry.module,
+      () => reasonDialog("重開修復",
+        `${entry.module} 無法繼續自動修復。原因為${entry.reason}。新請求會保留原始紀錄。`,
+        fields => preview({action: "reopen", job_id: job.job_id, repair_chain_id: entry.repair_chain_id, ...fields})),
+      "primary", "undo")));
   }
+  if (job.kind !== "scan" || job.state !== "FAILED" || job.repair_chain_id) return mute("此工作已結案");
   return btn("重跑失敗工作", () => preview({action: "rerun", job_id: job.job_id}), "primary", "undo");
 }
 

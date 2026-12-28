@@ -21,6 +21,7 @@ Worker 領工後的操作帶入 `attempt_id`、`generation`、`epoch`、`run_id`
 | POST /leases/{attempt_id}/renew | epoch、進度、快照 ID、階段 | 200，新期限或停止指示。失敗不得自行延長 |
 | POST /attempts/{attempt_id}/calls | 代理提供 call_id、snapshot_id、模型及本次用量上界所需參數，不含 Prompt 和公司 Token | 201，首次核可並記入在途，含 send_before。重送只回 200 狀態，不再授權 |
 | POST /calls/{call_id}/outcome | 原執行綁定、已結束或未送出證據、Gateway 收據參照與費用狀態 | 202，等待對帳。即使工作已結束也只能更新該操作，不可推進任務 |
+| POST /calls/{call_id}/unsent | 原裝置提供執行綁定及 attempt_id，且可證明沒有送出。中央在同一交易建立未送出紀錄或結清原核可 | 202，之後即使核可請求才抵達也不能取得送出權。查無資料本身不足以證明沒有扣款 |
 | GET /calls/{call_id} | 僅原授權範圍內查詢付費狀態 | 200，狀態和是否需要核對，不提供再次送出能力 |
 | POST /attempts/{attempt_id}/release | 停止原因、最後完整 checkpoint_id、代理停止結果和未決操作 | 202，進入停止核對。中央確認安全後才可轉派 |
 | POST /attempts/{attempt_id}/checkpoints | sequence、基準版本、階段、檔案清單與摘要 | 201，完整性檢查成功才回 checkpoint_id |

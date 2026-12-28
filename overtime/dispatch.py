@@ -147,6 +147,7 @@ class Dispatch:
                     or not repo["available"] or self.stopped(j, w, new=True)
                     or not cycle["started_at"] <= self.ts < j["deadline"]
                     or cycle["period_id"] != self.period
+                    or (cycle["mode"] == "scheduled" and not cycle.get("triggered"))
                     or (j["payer"] and j["payer"] != subject)
                     or (j["requested_worker"] and j["requested_worker"] != w["worker_id"])):
                 continue
@@ -200,7 +201,8 @@ class Dispatch:
             issue = self.ensure_chain(j, c)
             if j["phase"] == "REPAIR" and c.get("needs_round"):
                 require(len(issue["rounds"]) < 3, "已達修復上限")
-                issue["rounds"].append(uid("round"))
+                c["round_id"] = uid("round")
+                issue["rounds"].append(c["round_id"])
                 c["needs_round"] = False
                 j["repair_count"] = c["repair_count"] = len(issue["rounds"])
         aid = uid("attempt")
@@ -212,6 +214,7 @@ class Dispatch:
                  deadline=j["deadline"], lease_until=iso(min(self.now + timedelta(seconds=120),
                                                            time_of(j["deadline"]))),
                  snapshot_id=w["snapshot_id"], phase=j["phase"], job_id=j["job_id"],
+                 round_id=c.get("round_id") if j["phase"] == "REPAIR" else None,
                  revision_id=c["revision_id"], started_at=self.ts, outcome=None,
                  sequence=0, call_id=None)
         self.db["attempts"][aid] = a
@@ -293,6 +296,24 @@ class Dispatch:
         a["call_id"] = key
         return 201, dict(authorized=True, send_before=until, state="inflight")
 
+    def unsent(self, w, call_id, data):
+        """Record a local non-send even if the permit request has not reached us."""
+        key = identifier(call_id)
+        a = must(self.db["attempts"], data["attempt_id"])
+        self.binding(w, a, data)
+        require(a["call_id"] in (None, key), "呼叫不屬於此輪執行")
+        prior = self.db["calls"].get(key)
+        if prior:
+            require(prior["attempt_id"] == a["attempt_id"], "呼叫編號不符")
+            return self.outcome(w, key, dict(data, state="unsent"))
+        j = self.db["jobs"][a["job_id"]]
+        a["call_id"] = key
+        self.db["calls"][key] = dict(call_id=key, attempt_id=a["attempt_id"],
+            job_id=a["job_id"], repo_id=j["repo_id"], subject=a["subject"],
+            cycle_id=a["cycle_id"], period_id=a["period_id"], state="unsent",
+            created_at=self.ts, ended_at=self.ts, amount_usd=None)
+        return 202, dict(state="unsent")
+
     def outcome(self, w, call_id, data):
         call = must(self.db["calls"], call_id)
         a = self.db["attempts"][call["attempt_id"]]
@@ -361,6 +382,6 @@ class Dispatch:
                     and v.get("revision_id") == c["revision_id"],
                     "驗證版本不符")
             if result["verdict"] == "pass":
-                require(v.get("checks") and v.get("passed") and v.get("failed") == 0, "驗證不足")
+                require(runner.evidence_ok(self.task_data(j), v), "驗證不足", "INVALID_RESPONSE")
         self.accept_result(j, a, result)
         return 202, dict(state=j["state"], job_id=j["job_id"])

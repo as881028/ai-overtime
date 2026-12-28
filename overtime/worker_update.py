@@ -4,9 +4,12 @@ import hashlib
 import hmac
 import os
 import re
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from .client import RequestError
@@ -56,25 +59,114 @@ def switch(root, release):
         os.replace(link, root / "current")
 
 
+def verified_release(root, current, requested):
+    if version_numbers(requested) <= version_numbers(current):
+        raise ValueError("older release")
+    release = root / "releases" / requested
+    if not (root / "current").is_symlink():
+        raise ValueError("missing installation")
+    expected = signature(release, (root / "mock-update.key").read_bytes())
+    if (not hmac.compare_digest(expected, (release / "signature").read_text())
+            or (release / "WORKER_VERSION").read_text() != requested):
+        raise ValueError("unverified release")
+    return release
+
+
 def activate(root, current, requested, heartbeat):
+    """Prepare a restart. Keep current pointing to the last working daemon."""
     try:
-        if version_numbers(requested) <= version_numbers(current):
-            return "REJECTED"
-        release = root / "releases" / requested
-        if not (root / "current").is_symlink():
-            return "REJECTED"
-        expected = signature(release, (root / "mock-update.key").read_bytes())
-        if (not hmac.compare_digest(expected, (release / "signature").read_text())
-                or (release / "WORKER_VERSION").read_text() != requested):
-            return "REJECTED"
+        release = verified_release(root, current, requested)
     except (ValueError, OSError, TypeError):
         return "REJECTED"
     try:
-        # The previous release stays active unless both checks succeed.
         self_test(release)
-        if not heartbeat():
-            return "FAILED"
-        switch(root, release)
-        return "VERIFIED"
+        return "STAGED" if heartbeat() else "FAILED"
     except (OSError, RequestError, subprocess.SubprocessError):
         return "FAILED"
+
+
+STARTUP_FD = "OVERTIME_STARTUP_FD"
+STARTUP_TIMEOUT = 12
+
+
+def _confirm(worker, fd, hb):
+    """Called with the device lock held, before the first possible claim."""
+    try:
+        with socket.socket(fileno=fd) as channel:
+            if (worker.stopping or hb["stop"] or hb.get("update") != worker.version
+                    or worker.state.get("pending_update") != worker.version):
+                raise SystemExit(1)
+            channel.settimeout(STARTUP_TIMEOUT)
+            channel.sendall(b"1")
+            if channel.recv(1) != b"1":
+                raise SystemExit(1)
+    except OSError:
+        raise SystemExit(1) from None
+    worker.on_startup = None
+    worker.state.pop("pending_update")
+    worker.state["update_status"] = "VERIFIED"
+    worker._save()
+
+
+def _launch(root, release):
+    # Run the actual CLI with the same flags, not a simulation of daemon startup.
+    command = [sys.executable, "-s", "-E", "-B", "-m", "overtime.worker", *sys.argv[1:]]
+    previous = (root / "current").resolve(strict=True)
+    parent, child = socket.socketpair()
+    with parent, child:
+        parent.settimeout(STARTUP_TIMEOUT)
+        fd = child.fileno()
+        proc = subprocess.Popen(command, cwd=release, pass_fds=(fd,),
+                                env={**os.environ, STARTUP_FD: str(fd)})
+        child.close()
+        stopping = False
+
+        def stop(*_):
+            nonlocal stopping
+            stopping = True
+            proc.terminate()
+            parent.close()  # Interrupt a pending startup. Never start the fallback on SIGTERM.
+
+        handlers = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM)}
+        try:
+            if parent.recv(1) != b"1":
+                raise OSError("no startup heartbeat")
+            switch(root, release)
+            try:
+                parent.sendall(b"1")
+            except OSError:
+                switch(root, previous)
+                raise
+            parent.close()
+            return proc.wait()
+        except OSError:
+            if stopping:
+                return 0
+            raise
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            for sig, handler in handlers.items():
+                signal.signal(sig, handler)
+
+
+def startup(worker):
+    fd = os.environ.pop(STARTUP_FD, None)
+    if fd is not None:
+        worker.on_startup = lambda hb: _confirm(worker, int(fd), hb)
+        return
+    version = worker.state.get("pending_update")
+    if not version:
+        return
+    try:
+        release = verified_release(worker.root, worker.version, version)
+        return _launch(worker.root, release)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        # Continue serving on the old release. Back off a broken rollout.
+        with worker._locked():
+            if worker.state.get("pending_update") == version:
+                worker.state.pop("pending_update")
+                worker.state.update(update_status="FAILED", version=worker.version,
+                                    failed_update=version, update_retry_at=time.time()+300)
+                worker._save()

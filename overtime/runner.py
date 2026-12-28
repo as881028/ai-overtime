@@ -216,6 +216,31 @@ def _passes(test, fn):
         return False
 
 
+def evidence_ok(task, validation, ci=False):
+    """Derive the required checks from the pinned scope, never from the worker's counts."""
+    module, steps = task["module"], set(task["enabled_steps"])
+    extra = bool(steps & {"FULL_VALIDATION", "PROPERTY", "COUNTEREXAMPLE"})
+    required = {"原版既有測試", "候選既有測試", "無效輸入", "固定負載比對"}
+    required.update(name for name, _, _ in _examples(module, extra))
+    if task["kind"] == "optimization":
+        required.add("合併重複掃描")
+    if module == "search" and "FULL_VALIDATION" in steps:
+        required.add("搜尋與報表整合")
+    files = _files(task, FIRST)
+    if "regression_" + module + ".py" in files:
+        required.update(("候選新增回歸測試", "原版可重現已知錯誤" if module == "sort" else "偵測重複查詢遺漏"))
+    if ci:
+        required.update(name for name in files if name.startswith(("smoke_", "regression_")))
+    checks = validation.get("checks")
+    return (validation.get("profile") == PROFILE and validation.get("scope") == module
+            and validation.get("profile_digest") == task["profile_digest"]
+            and isinstance(checks, dict) and set(checks) == required
+            and all(value is True for value in checks.values())
+            and type(validation.get("passed")) is int and validation["passed"] == len(required)
+            and type(validation.get("failed")) is int and validation["failed"] == 0
+            and validation.get("counterexamples") == [])
+
+
 def _validate(task, variant, validation):
     module = task["module"]
     steps = task.get("enabled_steps", [])
@@ -308,7 +333,8 @@ def run(task, workdir):
     if scenario not in SCENARIOS:
         raise ValueError("UNKNOWN_SCENARIO")
     validation = {key: task.get(key) for key in ("candidate_sha", "base_sha", "revision_id", "session_id")}
-    validation.update(scope=task.get("module"), profile=PROFILE, checks={}, passed=0, failed=0,
+    validation.update(scope=task.get("module"), profile=PROFILE, profile_digest=task.get("profile_digest"),
+                      checks={}, passed=0, failed=0,
                       counterexamples=[], cross_review="未執行，未提供第二個核准模型",
                       limitations="單機合成工作量，未涵蓋真實資料庫、長期負載或第二模型",
                       environment="Python " + sys.version.split()[0] + " / " + sys.platform,

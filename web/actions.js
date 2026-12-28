@@ -80,11 +80,11 @@ export async function preview(payload) {
         ["扣款對象／規則", p.payer], ["執行方式", request.mode === "scheduled" ? "下次排程" : "立即執行"],
         ["輪次", mono(p.cycle_id)], ["計費週期", p.period_id], ["截止時間", date(p.deadline, "full")],
         ["預覽有效至", date(p.expires_at, "full")],
-        ...(target ? [["來源版本", mono(target.head_sha)]] : []),
+        ...(target || p.original_head ? [["來源版本", mono(target?.head_sha || p.original_head)]] : []),
         ...(request.reason ? [["理由", request.reason]] : []),
       ]), mute(`時間以 ${data.settings.timezone} 顯示。逾期須重新預覽。`));
     const endpoint = mr_id ? `/merge-requests/${path(mr_id)}/${action}` :
-      action === "reopen" ? `/repair-chains/${path(job.repair_chain_id)}/reopen` : "/jobs";
+      action === "reopen" ? `/repair-chains/${path(p.repair_chain_id)}/reopen` : "/jobs";
     view.submit("確認" + labels[action], async () => {
       const receipt = await api(endpoint, {...request, preview_id: p.preview_id});
       done(view, "已受理" + (receipt.job_ids?.length ? ` · ${receipt.job_ids.length} 筆工作` : ""));

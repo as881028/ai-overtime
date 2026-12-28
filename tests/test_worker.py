@@ -7,13 +7,163 @@ import sys
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+from overtime.api import App
 from overtime.client import Client, RequestError
 from overtime.local_mock import MockLedger
 from overtime.worker import Worker, digest, iso, run_session
 from overtime.worker_update import activate
+
+if __package__:
+    from .test_handoff import InProcess
+else:
+    from test_handoff import InProcess
+
+
+class RecoveryTests(unittest.TestCase):
+    """Use the durable central store so the Worker can really die mid-dispatch."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.now = datetime(2026, 12, 25, 12, 10, tzinfo=timezone.utc)
+        self.app = App(self.root / "central", "test-recovery-admin", clock=lambda: self.now)
+        self.session = self.app.login("admin", "test-recovery-admin")
+        for name in ("alice", "bob"):
+            code = self.app.request("POST", "/registration-codes", {"subject": name},
+                                    session=self.session, key=name)[1]["code"]
+            self.worker(name).register(code, name, name, consent=True)
+        self.app.request("PATCH", "/repos/search-api", {
+            "selected": True, "enabled_steps": ["BUG_FIX"], "config_version": 1,
+        }, session=self.session, key="select")
+        self.app.tick()
+
+    def worker(self, name="alice"):
+        return Worker(self.root / name, client=InProcess(self.app))
+
+    def state(self):
+        return self.app.request("GET", "/state", session=self.session)[1]
+
+    def crash(self, point):
+        child = """
+import os, sys
+from datetime import datetime
+from pathlib import Path
+sys.path.insert(0, 'tests')
+from test_handoff import InProcess
+from overtime.api import App
+from overtime.worker import Worker
+root, now, point = Path(sys.argv[1]), datetime.fromisoformat(sys.argv[2]), sys.argv[3]
+app = App(root / "central", "test-recovery-admin", clock=lambda: now)
+worker = Worker(root / "alice", client=InProcess(app))
+original = worker.gateway.send
+def interrupted(*args):
+    if point == "after":
+        original(*args)
+    os._exit(71)
+worker.gateway.send = interrupted
+worker.step()
+"""
+        proc = subprocess.run([sys.executable, "-B", "-c", child, str(self.root),
+                               self.now.isoformat(), point], timeout=15)
+        self.assertEqual(proc.returncode, 71)
+        self.now += timedelta(seconds=130)
+        self.app.tick()
+        self.assertEqual(self.worker("bob").step(), "IDLE")
+        [operation] = self.state()["operations"]
+        self.assertEqual(operation["action"], "CALL")
+        return "/calls/" + operation["id"]
+
+    def test_crash_after_debit_does_not_abandon_or_resend_call(self):
+        path = self.crash("after")
+        alice = self.worker()
+        self.assertEqual(alice.reconcile(), "RECONCILED")
+        self.assertEqual(alice.client.get(path)[1]["state"], "ended")
+        self.assertEqual(alice.reconcile(), "NO_PENDING_CALL")
+        self.assertEqual(self.state()["jobs"][0]["amount_usd"], "1.00")
+        self.assertEqual(self.worker("bob").step(), "QUEUED")
+
+    def test_error_after_debit_is_not_proof_of_non_delivery(self):
+        alice = self.worker()
+        send = alice.gateway.send
+        def lost_grant(*args):
+            send(*args)
+            raise RequestError("AUTH_REQUIRED")
+        with patch.object(alice.gateway, "send", side_effect=lost_grant):
+            self.assertEqual(alice.step(), "AUTH_REQUIRED")
+        self.assertEqual(self.worker("bob").step(), "IDLE")
+        self.assertEqual(self.worker().reconcile(), "RECONCILED")
+        self.assertEqual(self.state()["jobs"][0]["amount_usd"], "1.00")
+
+    def test_crash_before_debit_requires_original_ledger_to_prove_unsent(self):
+        path = self.crash("before")
+        other = Worker(self.root / "alice", ledger=self.root / "wrong.sqlite",
+                       client=InProcess(self.app))
+        self.assertEqual(other.reconcile(), "OUTCOME_UNKNOWN")
+        self.assertEqual(self.worker("bob").step(), "IDLE")
+        alice = self.worker()
+        self.assertEqual(alice.reconcile(), "RECONCILED")
+        self.assertEqual(alice.client.get(path)[1]["state"], "unsent")
+        self.assertEqual(self.state()["jobs"][0]["amount_usd"], "0.00")
+
+    def test_missing_permit_gets_unsent_receipt_and_cannot_be_revived(self):
+        alice = self.worker()
+        original = alice.client.post
+        delayed = []
+        def disconnect(path, body, **kwargs):
+            if path.endswith("/calls"):
+                delayed.append((path, body, kwargs))
+                raise RequestError("NETWORK_ERROR")
+            return original(path, body, **kwargs)
+        alice.client.post = disconnect
+        self.assertEqual(alice.step(), "NETWORK_ERROR")
+        [(path, body, kwargs)] = delayed
+        self.assertEqual(self.worker().reconcile(), "RECONCILED")
+        self.assertEqual(alice.client.get("/calls/" + body["call_id"])[1]["state"], "unsent")
+        try:
+            code, response = original(path, body, **kwargs)
+        except RequestError as exc:
+            self.assertEqual(exc.status, 409)
+        else:
+            self.assertFalse(response["authorized"])
+        self.assertEqual(self.state()["jobs"][0]["amount_usd"], "0.00")
+        self.assertEqual(self.worker().step(), "QUEUED")
+
+    def test_revoked_device_can_only_settle_its_own_unresolved_payment(self):
+        alice = self.worker()
+        alice.mocks["gateway"] = "timeout"
+        self.assertEqual(alice.step(), "OUTCOME_UNKNOWN")
+        old_token = alice.client.token
+        self.assertEqual(alice.revoke(), "REVOKED")
+        self.assertEqual(self.worker("bob").step(), "IDLE")
+        revoked = self.worker()
+        self.assertTrue(revoked.status()["reconciliation_pending"])
+        self.assertNotIn(old_token, json.dumps(revoked.status()))
+        for path in (self.root / "alice").glob("*.json"):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        original = revoked.client.post
+        def lose_response(path, body, **kwargs):
+            original(path, body, **kwargs)
+            raise RequestError("NETWORK_ERROR")
+        with patch.object(revoked.client, "post", side_effect=lose_response):
+            with self.assertRaisesRegex(RequestError, "NETWORK_ERROR"):
+                revoked.reconcile()
+        self.assertFalse(revoked.client.token)
+        self.assertEqual(self.state()["jobs"][0]["amount_usd"], "1.00")
+        revoked = self.worker()
+        self.assertEqual(revoked.reconcile(), "RECONCILED")
+        self.assertEqual(revoked.step(), "REVOKED")
+        self.assertFalse(revoked.client.token)
+        self.assertFalse(revoked.status().get("reconciliation_pending"))
+        self.assertEqual(self.state()["jobs"][0]["amount_usd"], "1.00")
+        self.assertFalse(self.state()["operations"])
+        self.assertEqual(self.worker("bob").step(), "QUEUED")
+        for path in (self.root / "alice").glob("*.json"):
+            self.assertNotIn(old_token, path.read_text())
 
 
 class Central:
@@ -74,8 +224,8 @@ class Central:
             if self.permit == "lost":
                 raise RequestError("OFFLINE")
             return (201 if self.permit == "ok" else 200), dict(authorized=True, send_before=before)
-        if path.endswith("/outcome"):
-            self.outcome = body["state"]
+        if path.endswith(("/outcome", "/unsent")):
+            self.outcome = "unsent" if path.endswith("/unsent") else body["state"]
             return 202, dict(state=self.outcome)
         if path == "/attempts/a/checkpoints":
             self.checkpoint = body["result"]
@@ -385,5 +535,6 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(installed.step(), "COMPLETED")
         self.assertEqual(current.resolve(), old)
         self.assertEqual(installed.step(), "UPDATED")
-        self.assertEqual(self.api.bodies("heartbeat")[-1]["version"], "1.0.1")
-        self.assertEqual(current.resolve().name, "1.0.1")
+        # Only the newly booted process can confirm activation (tested in test_update.py).
+        self.assertEqual(self.api.bodies("heartbeat")[-1]["version"], "1.0.0")
+        self.assertEqual(current.resolve(), old)
