@@ -1,0 +1,21 @@
+# Closed build context for both central and Worker images.
+**
+!Dockerfile
+!deploy/
+deploy/**
+!deploy/worker/
+deploy/worker/**
+!deploy/worker/Dockerfile
+!overtime/
+overtime/**
+!overtime/*.py
+!fixtures/
+fixtures/**
+!fixtures/*.py
+!web/
+web/**
+!web/*.html
+!web/*.css
+!web/*.js
+!web/*.svg
+!web/*.ico

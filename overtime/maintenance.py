@@ -1,0 +1,75 @@
+"""Retention and Monday reports. No login, token or model invocation here."""
+from datetime import timedelta
+from zoneinfo import ZoneInfo
+
+from .core import FINAL, UNRESOLVED, iso
+from .views import omit
+
+
+def prune(ctx):
+    db = ctx.db
+    cutoff = lambda days: iso(ctx.now - timedelta(days=days))
+    day7, day30, day180 = cutoff(7), cutoff(30), cutoff(180)
+    for table, key, expiry in (
+        ("sessions","expires_at",ctx.ts), ("previews","expires_at",ctx.ts),
+        ("requests","expires_at",ctx.ts), ("codes","expires_at",ctx.ts),
+        ("events","created_at",day30), ("snapshots","observed_at",day180),
+        ("limits","created_at",day180), ("receipts","created_at",day180),
+    ):
+        for rid, row in db[table].items():
+            if row[key] <= expiry:
+                db[table][rid] = None
+    unresolved = set()
+    for key, call in db["calls"].items():
+        if call["state"] in UNRESOLVED:
+            unresolved.add(call["job_id"])
+        elif call.get("ended_at",ctx.ts) <= day180:
+            db["calls"][key] = None
+    for cycle in db["cycles"].values():
+        if cycle["started_at"] <= day180:
+            cycle["balances"] = {}
+    for oid, op in db["operations"].items():
+        if op["state"] in ("blocked","unknown","running","pending"):
+            unresolved.add(op["job_id"])
+        elif op.get("ended_at", op["created_at"]) <= day7:
+            db["operations"][oid] = None
+    closed = {j["job_id"]:j["updated_at"] for j in db["jobs"].values()
+              if j["state"] in FINAL and j["job_id"] not in unresolved}
+    for key, cp in db["checkpoints"].items():
+        if closed.get(cp["job_id"],ctx.ts) <= day7:
+            db["checkpoints"][key] = None
+    for key, a in db["attempts"].items():
+        if closed.get(a["job_id"],ctx.ts) <= day180:
+            db["attempts"][key] = None
+    for key, end in closed.items():
+        j = db["jobs"][key]
+        if end <= day7:
+            for c in j["changes"]:
+                c.pop("patch",None)
+                c.pop("ci",None)
+            j.pop("instruction",None)
+            j.pop("templates",None)
+        if end <= day180:
+            # Keep only a non-personal contribution to trend counts.
+            db["totals"][key] = dict(cycles=j["cycles"], state=j["state"],
+                repaired=sum(c["repair_count"]>0 and c["state"]=="PUBLISHED" for c in j["changes"]))
+            db["jobs"][key] = None
+    for mr in db["mrs"].values():
+        if mr["state"] in ("closed", "merged") and mr["updated_at"] <= day180:
+            mr.update(patch="", validation={}, benchmark={}, reviews=[], ci={})
+    ctx.meta["last_prune"] = ctx.ts
+
+
+def periodic(ctx):
+    today = ctx.now.astimezone(ZoneInfo(ctx.settings["timezone"]))
+    if ctx.meta.get("last_prune","")[:10] != ctx.ts[:10]:
+        prune(ctx)
+    monday = (today-timedelta(days=today.weekday())).date().isoformat()
+    if ctx.meta.get("last_monday") != monday:
+        # One catch-up per week even if the server was down on Monday.
+        for report in ctx.reports("cycle"):
+            if report["mode"] == "scheduled" and report["started_at"][:10] < monday:
+                ctx.db["weekly"][monday] = omit(report, "starting_usd", "spent_usd", "usage_percent")
+                ctx.event("週報已彙整 " + report["cycle_id"])
+                break
+        ctx.meta["last_monday"] = monday

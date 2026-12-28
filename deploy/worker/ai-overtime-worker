@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+umask 077
+cd "$HOME/.local/state/ai-overtime/current"
+exec /usr/bin/python3 -B -E -s -m overtime.worker "$@"

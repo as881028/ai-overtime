@@ -1,0 +1,261 @@
+"""Administrative commands. Scope and payer are resolved here, never by the browser."""
+from datetime import timedelta
+import secrets
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from .core import (FINAL, SCENARIOS, STEPS, Problem, billing, boolean, deadline, digest,
+                   field, identifier, iso, money, must, number, require, schedule, time_of, uid, usd)
+
+
+class Catalog:
+    """Two-page synthetic GitLab group. IDs survive path changes."""
+    def pages(self):
+        for page in (("search-api", "billing-core"), ("inventory", "reports")):
+            yield [dict(repo_id=name, name=name, path="sample/" + name, target_branch="main",
+                        available=True, isolated=True, exclusive_source=True, size=(i+1) * 300) for i, name in enumerate(page)]
+
+
+class Management:
+    def sync(self, catalog):
+        try:
+            projects = [item for page in catalog.pages() for item in page]
+        except OSError:
+            self.meta["sync_error"] = True
+            self.event("專案清單讀取不完整，保留原有設定", level="warning")
+            return 503, {"code": "SYNC_ERROR", "message": "清單不完整，未覆寫專案", "retryable": True}
+        self.meta["sync_error"] = False
+        visible = set()
+        for p in projects:
+            rid = identifier(p["repo_id"])
+            visible.add(rid)
+            prior = self.db["repos"].get(rid)
+            if not prior:
+                self.db["repos"][rid] = dict(**p, selected=False, enabled_steps=list(STEPS),
+                    config_version=1, epoch=0, scenario="normal", last_analyzed_sha=None)
+            elif any(prior.get(k) != v for k, v in p.items()):
+                prior.update(p)
+                prior["config_version"] += 1
+        for r in self.db["repos"].values():
+            if r["repo_id"] not in visible and r["available"]:
+                r.update(available=False, config_version=r["config_version"]+1)
+            if not r["available"]:
+                self.cancel_repo(r["repo_id"])
+        self.event("已同步專案清單")
+        return 200, dict(count=len(visible))
+
+    def cancel_repo(self, rid):
+        for j in self.active_jobs():
+            if j["repo_id"] == rid:
+                self.cancel(j, "專案已停用")
+
+    def cancel(self, j, reason):
+        op = self.db["operations"].get(j.get("operation_id"))
+        if op and op["state"] in ("running", "unknown"):
+            j["cancel_pending"] = True
+            j["reason"] = "已要求停止，等待在途操作核對"
+        else:
+            if op:
+                op["state"] = "invalidated"
+                j["operation_id"] = None
+            self.release(j, reason, "CANCELLED")
+
+    def patch_repo(self, rid, data):
+        r = must(self.db["repos"], rid)
+        require(r["config_version"] == data.get("config_version"), "專案設定已更新")
+        steps = data.get("enabled_steps", r["enabled_steps"])
+        require(isinstance(steps, list) and len(steps) <= len(STEPS)
+                and all(s in STEPS for s in steps) and len(set(steps)) == len(steps),
+                "未知的優化項目")
+        scenario = data.get("scenario", r["scenario"])
+        require(scenario in SCENARIOS, "未知模擬情境")
+        r.update(selected=boolean(data.get("selected", r["selected"])), enabled_steps=steps,
+                 scenario=scenario, config_version=r["config_version"]+1)
+        if not r["selected"]:
+            self.cancel_repo(rid)
+        self.event("更新專案 " + r["name"])
+        return 200, r
+
+    def patch_settings(self, data):
+        s = self.settings
+        require(data["version"] == s["version"], "設定已變更，請重新載入")
+        for name, lo, hi in (("weekday",0,6), ("minute",0,59), ("hour",0,23),
+                             ("duration_hours",1,168), ("buffer_minutes",1,180)):
+            s[name] = number(data.get(name, s[name]), lo, hi)
+        s["enabled"] = boolean(data.get("enabled", s["enabled"]))
+        tz = field(data.get("timezone", s["timezone"]))
+        try:
+            ZoneInfo(tz)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise Problem("TIMEZONE", "時區不存在", 422)
+        s["timezone"] = tz
+        s["near_usd"] = usd(money(data.get("near_usd", s["near_usd"])))
+        s["model"] = data.get("model", s["model"])
+        require(s["model"] in ("mock-fast", "mock-deep"), "尚未核准的模型")
+        s["worker_version"] = identifier(data["worker_version"]) if data.get("worker_version") else ""
+        s["version"] += 1
+        self.event("更新部門排程與執行設定")
+        return 200, s
+
+    def prompt(self, pid, data, create, actor):
+        p = must(self.db["prompts"], pid)
+        require(p["version"] == data["version"], "模板已經變更")
+        if create:
+            version = p["versions"][-1]["version"] + 1
+            p["versions"].append(dict(version=version, body=field(data["body"], 12000),
+                                      author=actor, created_at=self.ts))
+        else:
+            version = number(data.get("active_version", p["active_version"]), 1, len(p["versions"]))
+            p["enabled"] = boolean(data.get("enabled", p["enabled"]))
+        p.update(version=p["version"]+1, active_version=version, body=p["versions"][version-1]["body"])
+        self.event(f"{pid} 模板切換至 v{version}", actor=actor)
+        return 200, p
+
+    def issue_code(self, data):
+        require(not self.meta["restoring"], "還原後尚未完成核對")
+        value = secrets.token_urlsafe(18)
+        expiry = iso(self.now+timedelta(minutes=10))
+        self.db["codes"][digest(value)] = dict(subject=identifier(data["subject"]), used=False,
+            expires_at=expiry, generation=self.meta["generation"])
+        self.event("已發行一次性註冊碼")
+        return 201, dict(code=value, expires_at=expiry)
+
+    def control(self, data, actor):
+        action, scope, target = data["action"], data["scope"], data["target_id"]
+        reason = field(data.get("reason") or "管理員操作", 500)
+        require(scope in ("global", "worker", "repo", "job") and
+                action in ("stop", "cancel", "resume", "pause"), "未知控制操作")
+        if scope == "global":
+            require(target == "*")
+        else:
+            must(self.db[scope+"s"], target)
+        if action == "cancel":
+            require(scope == "job" and self.db["jobs"][target]["state"] not in FINAL)
+            self.cancel(self.db["jobs"][target], reason)
+        elif action == "resume":
+            sid = data.get("expected_stop_id")
+            s = self.db["stops"].get(sid)
+            require(s and (s["scope"], s["target_id"]) == (scope, target)
+                    and self.meta["control_version"] == data.get("expected_control_version")
+                    and self.meta["generation"] == data.get("generation"),
+                    "停止事件已改變，請重新核對")
+            require(not self.meta["restoring"], "還原狀態尚未核對")
+            self.db["stops"][sid] = None
+        else:
+            require(action != "pause" or scope == "global")
+            for sid, old in self.db["stops"].items():
+                if (old["scope"], old["target_id"], old["action"]) == (scope,target,action):
+                    self.db["stops"][sid] = None
+            sid = uid("stop")
+            stop = dict(scope=scope, action=action, target_id=target, stop_id=sid,
+                        reason=reason, created_at=self.ts, version=self.meta["control_version"]+1,
+                        affected=[])
+            self.db["stops"][sid] = stop
+            if action == "stop":
+                for j in self.active_jobs():
+                    if scope != "global" and j.get(scope+"_id") != target:
+                        continue
+                    if j.get("worker_id"):
+                        stop["affected"].append(j["worker_id"])
+                    if j.get("attempt_id"):
+                        self.release(j, "管理員停止，須重新領工")
+                    op = self.db["operations"].get(j.get("operation_id"))
+                    if op and op["state"] == "pending":
+                        op["state"] = "invalidated"
+                        j.update(operation_id=None, checkpoint_id=None)
+                        self.set_phase(j, "VERIFY" if op["action"] != "FREEZE" else (
+                            "REPAIR" if self.current_change(j)["repair_count"] else "OPTIMIZE"),
+                                       reason="停止後需重新驗證")
+        self.meta["control_version"] += 1
+        self.event(f"{scope} {target} · {action}", actor=actor)
+        return 200, dict(control_version=self.meta["control_version"],
+                         stop_id=sid if action != "cancel" else None)
+
+    def preview(self, actor, data):
+        action = data["action"]
+        mode = data.get("mode", "now")
+        require(data.get("generation", self.meta["generation"]) == self.meta["generation"]
+                and data.get("expected_control_version", self.meta["control_version"]) == self.meta["control_version"],
+                "操作狀態已改變")
+        require(action in ("review", "revise", "run", "rerun", "reopen")
+                and (mode == "now" or (mode == "scheduled" and action == "revise")))
+        if data.get("worker_id"):
+            worker = must(self.db["workers"], data["worker_id"])
+            require(not worker["revoked"], "裝置已撤銷")
+        rid = data.get("repo_id")
+        if action in ("review", "revise"):
+            mr = must(self.db["mrs"], data["mr_id"])
+            require(mr["head_sha"] == data["expected_head_sha"] and mr["state"] == "opened",
+                    "MR 已變更")
+            if action == "revise":
+                field(data.get("reason"), 1500)
+            rid = mr["repo_id"]
+            if mode == "now":
+                require(any(w["subject"] == actor and not w["revoked"] and self.recent(w)
+                            for w in self.db["workers"].values()), "本人裝置未註冊或離線，不會借用同事額度")
+        if action in ("rerun", "reopen"):
+            old = must(self.db["jobs"], data["job_id"])
+            require(old["state"] in FINAL and old["kind"] == "scan", "僅已結束的一般掃描可重跑")
+            rid = old["repo_id"]
+            require(action == "reopen" or not old["repair_chain_id"], "修復已耗盡，請明確重開")
+        candidates = [must(self.db["repos"], rid)] if rid else self.db["repos"].values()
+        targets = {r["repo_id"]:r["config_version"] for r in candidates
+                   if r["selected"] and r["available"] and r["enabled_steps"]}
+        require(targets, "請先選取可執行的專案及優化項目")
+        scheduled = mode == "scheduled"
+        cid, start = schedule(self.now, self.settings, True) if scheduled else (uid("manual"), self.now)
+        require(not scheduled or self.settings["enabled"], "排程目前停用")
+        end = deadline(start, self.settings, scheduled)
+        require(end > start, "接近週期重置，停止付費操作")
+        expiry = min(self.now + timedelta(minutes=3), start if scheduled else end)
+        pid = uid("preview")
+        payer = actor if action in ("review", "revise") and not scheduled else (
+            worker["subject"] if data.get("worker_id") else "依各工作機本人當週額度配對")
+        visible = dict(preview_id=pid, payer=payer, period_id=billing(start)[0],
+                       deadline=iso(end), expires_at=iso(expiry), cycle_id=cid, scope=list(targets))
+        self.db["previews"][pid] = dict(**visible, actor=actor, payload=data, targets=targets,
+            version=self.meta["control_version"], generation=self.meta["generation"],
+            settings_version=self.settings["version"], start=iso(start))
+        return 201, visible
+
+    def submit(self, data, actor, route):
+        p = must(self.db["previews"], data.get("preview_id"))
+        body = {k:v for k,v in data.items() if k != "preview_id"}
+        require(p["actor"] == actor and p["payload"] == body, "請求與預覽不符")
+        action = body["action"]
+        old = self.db["jobs"].get(body.get("job_id"))
+        expected = "/jobs"
+        if action in ("review", "revise"):
+            expected = "/merge-requests/" + body["mr_id"] + "/" + action
+        elif action == "reopen":
+            require(old and old["repair_chain_id"], "缺少原修復鏈")
+            expected = "/repair-chains/" + old["repair_chain_id"] + "/reopen"
+        require(route == expected, "請求動作不符")
+        if "job_ids" in p:
+            return 200, dict(job_ids=p["job_ids"])
+        require(p["expires_at"] > self.ts and self.meta["generation"] == p["generation"]
+                and self.settings["version"] == p["settings_version"]
+                and p["version"] == self.meta["control_version"] and not self.stopped(new=True),
+                "預覽已過期或控制狀態改變")
+        cycle = self.db["cycles"].get(p["cycle_id"])
+        if not cycle:
+            cycle = self.new_cycle(p["cycle_id"], time_of(p["start"]), body.get("mode", "now"), actor)
+        require(cycle["deadline"] == p["deadline"] and p["period_id"] == cycle["period_id"])
+        mr, chain = None, None
+        if action in ("review", "revise"):
+            mr = must(self.db["mrs"], body["mr_id"])
+            require(mr["state"] == "opened" and mr["head_sha"] == body.get("expected_head_sha"))
+        if action == "reopen":
+            field(body.get("reason"), 1500)
+            chain = next((e for e in self.db["issues"].values()
+                          if e["repair_chain_id"] == old["repair_chain_id"] and e["blocked"]), None)
+            require(chain, "這條修復鏈已重新開啟")
+            chain.update(blocked=False, previous_chain_id=chain["repair_chain_id"],
+                         repair_chain_id=uid("fix"), rounds=[])
+        ids = []
+        for rid, version in p["targets"].items():
+            repo = self.db["repos"][rid]
+            require(repo["config_version"] == version, "專案版本已改變")
+            ids.append(self.queue(repo, cycle, actor, action if mr else "scan",
+                       body.get("worker_id"), mr, body.get("reason", ""), chain))
+        p["job_ids"] = ids
+        return 202, dict(job_ids=ids)

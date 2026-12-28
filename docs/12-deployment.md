@@ -4,6 +4,8 @@
 
 ## 部署拓撲
 
+下表描述內網試點。開發版只綁定本機，請依 [Compose 演練](../deploy/compose.md)、[Worker 指南](worker-guide.md)和[備份操作](../deploy/backup.md)執行。
+
 V1.0 建議使用一台公司內網 Ubuntu Server，以 Docker Compose 管理中央服務。首版接受單機維護期間暫停派工。個人電腦獨立安裝 Worker，模型與業務程式在工作站的隔離容器執行。獨立驗證由公司 GitLab Runner 負責。實際內網位置、資源、版本、備援、憑證與維運人員見 [I06 至 I08](14-company-integration.md)。
 
 | 元件 | 部署要求 | 啟動自檢 |

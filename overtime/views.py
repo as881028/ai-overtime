@@ -1,0 +1,135 @@
+"""Read projections with short-lived personal data and durable engineering totals."""
+from collections import defaultdict
+from datetime import timedelta
+from decimal import Decimal
+from zoneinfo import ZoneInfo
+
+from .core import FINAL, STEPS, UNRESOLVED, iso, time_of, usd
+
+
+def omit(row, *keys):
+    return {k:v for k,v in row.items() if k not in keys}
+
+
+def amount(values):
+    return sum((Decimal(value) for value in values), Decimal(0))
+
+
+class Views:
+    def events(self, job_id=None, after=""):
+        rows = [e for e in self.db["events"].values() if e["id"] > after
+                and (not job_id or e["job_id"] == job_id)]
+        return sorted(rows, key=lambda x:x["id"], reverse=True)[:500]
+
+    def job_view(self, j):
+        result = omit(j, "changes", "templates", "instruction", "payer", "cycles", "requested_worker")
+        if time_of(j["created_at"]) <= self.now-timedelta(days=180):
+            result["amount_usd"] = None
+        return result
+
+    def workers(self):
+        result = []
+        busy = {j.get("worker_id"):j["job_id"] for j in self.active_jobs()}
+        for w in self.db["workers"].values():
+            wid = w["worker_id"]
+            snap = self.db["snapshots"].get(w.get("last_snapshot_id"))
+            if snap and time_of(snap["observed_at"]) <= self.now - timedelta(days=180):
+                snap = None
+            if w["revoked"]:
+                state, snap = "revoked", None
+            elif w["pause_id"] or self.stopped(worker=w):
+                state = "paused"
+            elif not self.recent(w):
+                state = "offline"
+            elif wid in busy:
+                state = "busy"
+            elif w["reason"] in ("AUTH_REQUIRED", "QUOTA_ERROR", "SUBJECT_MISMATCH", "ERROR"):
+                state = "error"
+            else:
+                state = "ready" if w["ready"] else "idle"
+            result.append(dict(**omit(w, "snapshot_id", "last_snapshot_id"), state=state,
+                               remaining_usd=snap["remaining_usd"] if snap else None,
+                               observed_at=snap["observed_at"] if snap else None,
+                               quota_valid=bool(self.current_snapshot(w)), job_id=busy.get(wid)))
+        return result
+
+    def reports(self, group="cycle"):
+        groups = defaultdict(list)
+        zone = ZoneInfo(self.settings["timezone"])
+        for cycle in self.db["cycles"].values():
+            if cycle["started_at"] > self.ts:
+                continue
+            key = cycle["cycle_id"]
+            if group in ("week", "month"):
+                key = time_of(cycle["started_at"]).astimezone(zone).strftime(
+                    "%G-W%V" if group == "week" else "%Y-%m")
+            groups[key].append(cycle)
+        reports = []
+        for key, cycles in groups.items():
+            ids = {c["cycle_id"] for c in cycles}
+            jobs = [j for j in self.db["jobs"].values() if ids.intersection(j["cycles"])]
+            mrs = [m for m in self.db["mrs"].values() if m.get("cycle_id") in ids]
+            calls = [c for c in self.db["calls"].values() if c["cycle_id"] in ids]
+            unknown = sum(c["state"] in UNRESOLVED for c in calls)
+            balances = {}
+            for cycle in sorted(cycles, key=lambda x:x["started_at"]):
+                for subject, value in cycle["balances"].items():
+                    balances.setdefault((cycle["period_id"], subject), value)
+            start = min(c["started_at"] for c in cycles)
+            details = time_of(start) > self.now-timedelta(days=180)
+            # Avoid disclosing a single account by subtraction between nested aggregates.
+            visible = (details and bool(balances)
+                       and all(len(c["balances"]) > 1 for c in cycles)
+                       and len({tuple(sorted(c["balances"])) for c in cycles}) == 1)
+            total = amount(balances.values())
+            spent = amount(c["amount_usd"] for c in calls if c["state"] == "ended")
+            usage = (float(round(spent * 100/total, 2)) if visible and total and not unknown
+                     and len({c["period_id"] for c in cycles}) == 1 else None)
+            archived = [j for j in self.db["totals"].values() if ids.intersection(j["cycles"])]
+            failed = sum(j["state"] == "FAILED" for j in jobs+archived)
+            completed = sum(j["state"] == "COMPLETED" for j in jobs+archived)
+            last = max([start] + [j["updated_at"] for j in jobs] +
+                       [m["updated_at"] for m in mrs] +
+                       [c.get("ended_at",c["created_at"]) for c in calls])
+            reports.append(dict(cycle_id=key, deadline=max(c["deadline"] for c in cycles),
+                generated_at=self.ts, updated_at=last, complete=not unknown and
+                all(j["state"] in FINAL for j in jobs), mode=cycles[0]["mode"] if group=="cycle" else group,
+                started_at=start, job_count=len(jobs)+len(archived), completed=completed, failed=failed,
+                waiting=sum(j["state"] not in FINAL for j in jobs),
+                mr_count=len(mrs), merged=sum(m["state"] == "merged" for m in mrs),
+                repaired=sum(c["repair_count"] > 0 and c["state"] == "PUBLISHED" for j in jobs for c in j["changes"]) + sum(j["repaired"] for j in archived),
+                bugs=sum(m["kind"] == "bug" for m in mrs),
+                spent_usd=usd(spent) if visible and not unknown else None,
+                starting_usd=usd(total) if visible else None, usage_percent=usage,
+                unknown_count=unknown, expired=not details))
+        return sorted(reports, key=lambda x:x["started_at"], reverse=True)
+
+    def state(self, actor):
+        workers = self.workers()
+        recent = {}
+        for w in workers:
+            if w["quota_valid"] and w["remaining_usd"] is not None:
+                recent[w["subject"]] = min(Decimal(w["remaining_usd"]), recent.get(w["subject"], Decimal(500)))
+        stops = []
+        for s in self.db["stops"].values():
+            confirmed = sum(self.db["workers"][wid]["seen_version"] >= s["version"] for wid in s["affected"])
+            stops.append(dict(**s, total=len(s["affected"]), confirmed=confirmed))
+        ops = [omit(op, "task") for op in self.db["operations"].values()
+               if op["state"] in ("unknown", "blocked")]
+        ops += [dict(id=c["call_id"], state=c["state"], action="CALL", job_id=c["job_id"],
+                     created_at=c["created_at"]) for c in self.db["calls"].values()
+                if c["state"] in UNRESOLVED]
+        return dict(admin=actor, now=self.ts, period_id=self.period, mock=True, stops=stops,
+            generation=self.meta["generation"], control_version=self.meta["control_version"],
+            sync_error=self.meta.get("sync_error"), operations=ops,
+            last_scheduled_cycle_id=max((c["cycle_id"] for c in self.db["cycles"].values()
+                if c["mode"]=="scheduled" and c["started_at"]<=self.ts), default=None),
+            settings=self.settings, workers=workers, repos=self.db["repos"].values(),
+            steps=[dict(id=k,name=v) for k,v in STEPS.items()],
+            prompts=self.db["prompts"].values(), reports=self.reports(), weekly=self.db["weekly"].values(), events=self.events(),
+            jobs=sorted([self.job_view(j) for j in self.db["jobs"].values()],
+                        key=lambda x:x["created_at"], reverse=True),
+            mrs=[omit(m,"patch","history") for m in self.db["mrs"].values()],
+            ready_count=sum(w["state"] == "ready" for w in workers),
+            active_count=len(self.active_jobs()), mr_count=len(self.db["mrs"].values()),
+            remaining_usd=usd(amount(recent.values())) if len(recent)>1 else None)

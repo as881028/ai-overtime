@@ -1,0 +1,341 @@
+"""Serial per-project pipeline. No model call is made by this service."""
+from datetime import timedelta
+from decimal import Decimal
+
+from . import runner
+from .lab import REQUIRED_JOBS
+from .core import (FINAL, UNRESOLVED, Problem, billing, deadline, digest, iso, must,
+                   require, schedule, time_of, uid, usd)
+
+
+class Workflow:
+    def new_cycle(self, cycle_id, start, mode, actor):
+        end = deadline(start, self.settings, mode == "scheduled")
+        require(end > start, "已接近本週額度截止")
+        cycle = dict(cycle_id=cycle_id, mode=mode, started_at=iso(start), deadline=iso(end),
+                     period_id=billing(start)[0], actor=actor, balances={}, scanned=[])
+        self.db["cycles"][cycle_id] = cycle
+        return cycle
+
+    def queue(self, repo, cycle, actor, kind="scan", worker_id=None, mr=None, reason="", chain=None):
+        rid = repo["repo_id"]
+        require(repo["selected"] and repo["available"] and repo["enabled_steps"],
+                "專案尚未啟用或無可執行項目")
+        for old in self.active_jobs():
+            if old["repo_id"] != rid:
+                continue
+            if old["kind"] == kind == "scan":
+                return old["job_id"]
+            if mr and old.get("mr_id") == mr["id"]:
+                raise Problem("PENDING", "此 MR 已有待辦請求")
+        phases = {}
+        for prompt in self.db["prompts"].values():
+            require(prompt["enabled"], "必要模板已停用，請先恢復")
+            phases[prompt["id"]] = dict(body=prompt["body"], version=prompt["active_version"])
+        if kind == "scan":
+            cycle["scanned"].append(rid)
+        jid = uid("job")
+        j = dict(job_id=jid, repo_id=rid, kind=kind, actor=actor, reason="", instruction=reason,
+                 created_at=self.ts, updated_at=self.ts, changes=[], index=0, module="",
+                 base_sha=self.lab.base(rid), cycle_id=cycle["cycle_id"], cycles=[cycle["cycle_id"]],
+                 worker_id=None, attempt_id=None, operation_id=None, requested_worker=worker_id,
+                 payer=actor if mr and cycle["mode"] == "now" else None,
+                 enabled_steps=repo["enabled_steps"][:], config_version=repo["config_version"],
+                 templates=phases, scenario=repo["scenario"], model=self.settings["model"],
+                 mr_id=mr["id"] if mr else None, previous_sha=mr["head_sha"] if mr else "",
+                 repair_count=0, repair_chain_id=None, amount_usd="0.00",
+                 checkpoint_id=None, deadline=cycle["deadline"], retries=0)
+        if mr:
+            j["enabled_steps"] = mr["enabled_steps"][:]
+        self.db["jobs"][jid] = j
+        plans = runner.plan(j["enabled_steps"]) if not mr else [
+            dict(module=mr["module"], kind=mr["kind"], step=mr["step"])]
+        for plan in plans:
+            module = plan["module"]
+            key = digest([rid, repo["target_branch"], module, plan["kind"]])
+            if chain and chain["issue_key"] != key:
+                continue
+            if not mr and any(m["repo_id"] == rid and m["module"] == module and
+                              m["state"] == "opened" for m in self.db["mrs"].values()):
+                self.event("已有開啟中的 MR，略過 " + module, j)
+                continue
+            previous = self.db["issues"].get(key)
+            if previous and previous["blocked"] and kind != "review":
+                j["repair_chain_id"] = previous["repair_chain_id"]
+                self.event("修復已耗盡，等待管理員重開 " + module, j, "warning")
+                continue
+            cid = mr["id"] if mr else uid("change")
+            c = dict(**plan, change_id=cid, issue_key=key, repair_count=0,
+                     state="QUEUED", candidate_sha="", revision_id="", summary="",
+                     benchmark={}, validation={}, patch=mr["patch"] if mr else "")
+            if kind == "review":
+                c.update(candidate_sha=mr["head_sha"], revision_id=mr["revision_id"])
+            j["changes"].append(c)
+        phase = {"review": "REVIEW", "revise": "OPTIMIZE"}.get(kind, "ANALYZE")
+        if j["changes"]:
+            j["module"] = j["changes"][0]["module"]
+            self.set_phase(j, phase)
+        else:
+            self.set_phase(j, phase, "COMPLETED", "所有範圍已處理或等待人工核對")
+        return jid
+
+    def schedule_jobs(self):
+        current, start = schedule(self.now, self.settings)
+        if not self.settings["enabled"] or self.stopped(new=True):
+            return
+        if not start <= self.now < deadline(start, self.settings):
+            return
+        cycle = self.db["cycles"].get(current)
+        if not cycle:
+            cycle = self.new_cycle(current, start, "scheduled", "scheduler")
+        if cycle.get("triggered") or self.ts >= cycle["deadline"]:
+            return
+        if any(not p["enabled"] for p in self.db["prompts"].values()):
+            return
+        cycle["triggered"] = True
+        self.event("啟動排程 " + current)
+        for r in self.db["repos"].values():
+            if not (r["selected"] and r["available"] and r["enabled_steps"]):
+                continue
+            rid = r["repo_id"]
+            if rid in cycle["scanned"]:
+                continue
+            active = next((j for j in self.active_jobs()
+                           if j["repo_id"] == rid and j["kind"] == "scan"), None)
+            if active:
+                cycle["scanned"].append(rid)
+                if not self.locked(active) and active["deadline"] <= self.ts:
+                    active.update(cycle_id=current, deadline=cycle["deadline"], requested_worker=None)
+                    active["cycles"].append(current)
+                    self.set_phase(active, active["phase"], reason="跨週接續")
+                continue
+            self.queue(r, cycle, "scheduler")
+
+    def current_change(self, j):
+        return j["changes"][j["index"]]
+
+    def ensure_chain(self, j, c):
+        table = self.db["issues"]
+        key = c["issue_key"]
+        entry = table.get(key)
+        if not entry or entry.get("resolved"):
+            entry = dict(issue_key=key, repair_chain_id=uid("fix"), job_id=j["job_id"],
+                         rounds=[], blocked=False, resolved=False)
+            table[key] = entry
+        require(not entry["blocked"], "修復已耗盡，等待人工重開")
+        entry["job_id"] = j["job_id"]
+        c["repair_chain_id"] = entry["repair_chain_id"]
+        c["repair_count"] = j["repair_count"] = len(entry["rounds"])
+        return entry
+
+    def next_change(self, j, state, reason):
+        c = self.current_change(j)
+        c.update(state=state, summary=reason)
+        issue = self.db["issues"].get(c["issue_key"])
+        if issue and state == "PUBLISHED":
+            issue["resolved"] = True
+        self.event(c["module"] + " · " + reason, j, "error" if state == "FAILED" else "info")
+        j.update(index=j["index"]+1, checkpoint_id=None, retries=0)
+        if j.get("cancel_pending"):
+            self.set_phase(j, j["phase"], "CANCELLED", "已停止，已送出的操作完成核對")
+            return
+        if j["index"] == len(j["changes"]):
+            failed = [x for x in j["changes"] if x["state"] == "FAILED"]
+            final = "FAILED" if len(failed) == len(j["changes"]) else "COMPLETED"
+            self.set_phase(j, j["phase"], final, reason if len(j["changes"]) == 1 else
+                           f'完成 {len(j["changes"])} 個項目，{len(failed)} 個未通過')
+            return
+        j.update(module=self.current_change(j)["module"], repair_count=0)
+        self.set_phase(j, "OPTIMIZE")
+
+    def failure(self, j, reason):
+        c = self.current_change(j)
+        issue = self.ensure_chain(j, c)
+        if len(issue["rounds"]) >= 3:
+            issue["blocked"] = True
+            j["repair_chain_id"] = issue["repair_chain_id"]
+            self.next_change(j, "FAILED", "已修復三次仍失敗 · " + reason)
+            return
+        # Allocate a round only when a worker actually acquires the repair lease.
+        c.update(needs_round=True, failure=reason)
+        j["checkpoint_id"] = None
+        self.set_phase(j, "REPAIR", reason=reason)
+
+    def task_data(self, j):
+        c = self.current_change(j)
+        phase = j["phase"]
+        return dict(job_id=j["job_id"], repo_id=j["repo_id"], base_sha=j["base_sha"],
+                    phase=phase, scenario=j["scenario"], module=c["module"], kind=c["kind"],
+                    step=c["step"], change_id=c["change_id"], model=j["model"],
+                    repair_count=c["repair_count"], enabled_steps=j["enabled_steps"],
+                    reason=c.get("failure") if phase == "REPAIR" else j["instruction"],
+                    candidate_sha=c["candidate_sha"], previous_sha=j["previous_sha"],
+                    revision_id=c["revision_id"], validation_id=c.get("validation_id", ""),
+                    candidate_digest=digest(c["patch"]), rules_version=1,
+                    profile_digest=digest([j["config_version"], j["enabled_steps"], runner.PROFILE]),
+                    checkpoint={"patch": c["patch"]} if c["patch"] else {})
+
+    def accept_result(self, j, a, result):
+        phase, c = j["phase"], self.current_change(j)
+        verdict, summary = result["verdict"], result["summary"]
+        a.update(outcome=verdict, ended_at=self.ts)
+        j.update(attempt_id=None, worker_id=None, checkpoint_id=None, retries=0)
+        if phase == "REVIEW":
+            mr = self.db["mrs"][j["mr_id"]]
+            current = self.lab.lookup(j["repo_id"], mr["id"])
+            if not current or current["head_sha"] != j["previous_sha"] or current["state"] != "opened":
+                self.next_change(j, "FAILED", "MR 已改變，本次複審過期")
+                return
+            mr["reviews"].append(dict(summary=summary, created_at=self.ts,
+                                      head_sha=j["previous_sha"], verdict=verdict))
+            self.next_change(j, "REVIEWED", summary)
+        elif phase == "ANALYZE":
+            if verdict != "pass":
+                self.set_phase(j, phase, "FAILED", summary)
+            else:
+                self.db["repos"][j["repo_id"]]["last_analyzed_sha"] = j["base_sha"]
+                self.set_phase(j, "OPTIMIZE")
+        elif phase == "VERIFY":
+            c.update(validation=result["validation"], verify_session=a["session_id"],
+                     benchmark=result["benchmark"], summary=summary)
+            if verdict == "pass":
+                c["verified"] = [c["revision_id"], c["candidate_sha"], j["base_sha"]]
+                c["validation_id"] = uid("ci")
+                self.operation(j, "CI")
+            elif verdict == "fail":
+                self.failure(j, summary)
+            else:
+                self.next_change(j, "SKIPPED", summary)
+        elif verdict == "pass":
+            c.update(patch=result["patch"], benchmark=result["benchmark"], summary=summary,
+                     revision_id=uid("rev"), candidate_sha="", validation_id="",
+                     verify_session=None, verified=None, producer=a["session_id"])
+            self.operation(j, "FREEZE")
+        elif phase == "REPAIR":
+            self.failure(j, summary)
+        else:
+            self.next_change(j, "SKIPPED" if verdict != "fail" else "FAILED", summary)
+
+    def operation(self, j, action):
+        c = self.current_change(j)
+        oid = uid("op")
+        task = self.task_data(j)
+        task.update(phase=action, session_id=uid("ci-session"), run_id=uid("run"))
+        self.db["operations"][oid] = dict(id=oid, action=action, job_id=j["job_id"],
+                                          task=task, state="pending", created_at=self.ts,
+                                          generation=self.meta["generation"], attempts=0)
+        j["operation_id"] = oid
+        self.set_phase(j, action, "WAITING")
+        c["state"] = action
+
+    def fresh(self, op, j):
+        if (j["state"] in FINAL or j.get("operation_id") != op["id"]
+                or op["generation"] != self.meta["generation"]):
+            return False
+        task, c = op["task"], self.current_change(j)
+        return all(task[k] == c.get(k, "") for k in
+                   ("revision_id", "change_id", "validation_id", "candidate_sha")) and (
+                   task["candidate_digest"] == digest(c["patch"]) and task["base_sha"] == j["base_sha"])
+
+    def take_operation(self):
+        for op in self.db["operations"].values():
+            if op["state"] != "pending":
+                continue
+            j = self.db["jobs"][op["job_id"]]
+            if not self.fresh(op, j):
+                op.update(state="invalidated")
+                continue
+            repo = self.db["repos"][j["repo_id"]]
+            if self.stopped(j) or not (repo["selected"] and repo["available"]):
+                continue
+            c = self.current_change(j)
+            if op["action"] != "FREEZE" and not (
+                    repo.get("isolated") is True and repo.get("exclusive_source") is True):
+                op.update(state="blocked")
+                j["reason"] = "無法確認下游隔離或來源保護，保留候選"
+                self.event(j["reason"], j, "warning")
+                continue
+            if op["action"] != "FREEZE":
+                if c.get("verified") != [c["revision_id"], c["candidate_sha"], j["base_sha"]]:
+                    op.update(state="blocked")
+                    continue
+                if op["action"] == "PUBLISH" and not self.ci_ok(c, op["task"], c["ci"]):
+                    op.update(state="blocked")
+                    continue
+            op.update(state="running", claimed_at=self.ts, attempts=op["attempts"]+1)
+            result = c.get("ci") if op["action"] == "PUBLISH" else dict(
+                patch=c["patch"], benchmark=c["benchmark"], summary=c["summary"])
+            return op, result
+        return None
+
+    @staticmethod
+    def ci_ok(c, task, result):
+        v = result.get("validation", {})
+        return (result.get("verdict") == "pass" and c["validation_id"] == task["validation_id"]
+                and all(v.get(k) == task[k] and task[k] for k in
+                        ("revision_id", "validation_id", "candidate_sha", "base_sha"))
+                and v.get("profile") == runner.PROFILE and v.get("failed") == 0
+                and v.get("project_id") == "mock-isolated-ci"
+                and {job["name"] for job in v.get("jobs", [])} == set(REQUIRED_JOBS)
+                and all(job.get("status") == "success" for job in v["jobs"])
+                and v.get("pipeline_id") == "pipeline-" + task["validation_id"])
+
+    def complete_operation(self, oid, result, error=None):
+        op = self.db["operations"][oid]
+        j = self.db["jobs"][op["job_id"]]
+        if op["state"] != "running":
+            return
+        if error == "temporary":
+            op["state"] = "unknown" if op["action"] == "PUBLISH" else (
+                "pending" if op["attempts"] < 3 else "blocked")
+            j["reason"] = "外部操作未確認，等待核對"
+            self.event(j["reason"], j, "warning")
+            return
+        if not self.fresh(op, j):
+            op.update(state="obsolete")
+            return
+        j["operation_id"] = None
+        op.update(state="rejected" if error else "completed", ended_at=self.ts)
+        c = self.current_change(j)
+        if j.get("cancel_pending") and op["action"] != "PUBLISH":
+            self.set_phase(j, j["phase"], "CANCELLED", "已停止，未發佈")
+        elif error:
+            self.next_change(j, "FAILED", "版本不符或候選範圍不安全")
+        elif op["action"] == "FREEZE":
+            c.update(candidate_sha=result, state="VERIFY")
+            self.set_phase(j, "VERIFY")
+        elif op["action"] == "CI":
+            c["ci"] = result
+            if self.ci_ok(c, op["task"], result):
+                self.operation(j, "PUBLISH")
+            elif result.get("verdict") == "fail":
+                self.failure(j, "獨立 CI 未通過")
+            else:
+                self.next_change(j, "FAILED", "缺少可信 CI 證據")
+        else:
+            require(result["head_sha"] == c["candidate_sha"], "來源版本不符")
+            key = c["change_id"]
+            mr = self.db["mrs"].get(key, dict(id=key, reviews=[], history=[], created_at=self.ts))
+            mr.update(result)
+            mr.update(repo_id=j["repo_id"], job_id=j["job_id"], step=c["step"], kind=c["kind"],
+                      enabled_steps=j["enabled_steps"],
+                      module=c["module"], updated_at=self.ts, summary=c["summary"],
+                      patch=c["patch"], validation=c["validation"], benchmark=c["benchmark"],
+                      ci=c["ci"]["validation"], cycle_id=mr.get("cycle_id", j["cycle_id"]))
+            mr["history"].append(dict(created_at=self.ts, head_sha=c["candidate_sha"],
+                                      revision_id=c["revision_id"], summary=c["summary"],
+                                      validation_id=c["validation_id"]))
+            self.db["mrs"][key] = mr
+            self.next_change(j, "PUBLISHED", c["summary"])
+
+    def expire(self):
+        for j in self.active_jobs():
+            a = self.db["attempts"].get(j.get("attempt_id"))
+            if a and (a["lease_until"] <= self.ts or a["deadline"] <= self.ts):
+                self.release(j, "租約到期")
+            if j.get("operation_id") or self.ts < j["deadline"] or self.locked(j):
+                continue
+            if j["kind"] != "scan":
+                self.set_phase(j, j["phase"], "CANCELLED", "已過人工授權期限")
+            elif j["state"] != "WAITING":
+                self.set_phase(j, j["phase"], "WAITING", "等待下次週五排程")

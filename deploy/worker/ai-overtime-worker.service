@@ -1,0 +1,17 @@
+[Unit]
+Description=AI Overtime (synthetic sessions only)
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/ai-overtime-worker --system-session --container run
+Restart=on-failure
+RestartSec=4
+TimeoutStopSec=35
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+LimitCORE=0
+
+[Install]
+WantedBy=default.target
