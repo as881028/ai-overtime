@@ -1656,6 +1656,51 @@ class CentralTests(unittest.TestCase):
         self.snapshot(b, seq=2)
         self.assertEqual(self.state()["reports"][0]["unreadable_accounts"], 0)
 
+    def test_final_reading_cannot_make_a_later_single_payer_visible(self):
+        self.now -= timedelta(minutes=4)
+        self.select()
+        self.select("reports")
+        alice = self.worker("alice", remaining_usd="23.00")
+        self.drain(alice, self.start())
+        self.assertEqual(self.state()["workers"][0]["remaining_usd"], "20.00")
+        self.now += timedelta(seconds=10)
+        bob = self.worker("bob", remaining_usd="10.00")
+        self.drain(bob, self.start(repo_id="reports"))
+        state = self.state()
+        self.assertEqual(len(state["mrs"]), 2)
+        self.assertEqual(len(state["reports"]), 2)
+        for report in state["reports"]:
+            for field in ("starting_usd", "remaining_usd", "spent_usd", "usage_percent", "last_balance_at"):
+                self.assertIsNone(report[field], field)
+
+    def test_preclaim_reading_does_not_compete_in_an_unrelated_new_cycle(self):
+        self.select()
+        self.select("reports")
+        alice, bob = self.worker("alice"), self.worker("bob")
+        self.start()
+        sid = self.snapshot(alice, "20.00")
+        self.select(selected=False)
+        self.start(repo_id="reports")
+        self.assertEqual(self.claim(alice, sid)[0], 204)
+        self.assertEqual(self.claim(bob, self.snapshot(bob))[0], 200)
+        self.assertTrue(all(r["starting_usd"] is None for r in self.state()["reports"]))
+
+    def test_reading_observed_before_scheduled_start_cannot_join_after_delivery_delay(self):
+        self.select()
+        a = self.worker("alice")
+        observed = iso(self.now)
+        self.now += timedelta(minutes=1)
+        self.app.tick()
+        a.client.post("/workers/heartbeat", dict(version="1.0", idle=True, ready=True, reason="READY"))
+        row = a.client.post("/quota-snapshots", dict(subject="alice", pool_id="mock",
+            period_id=self.state()["period_id"], status="OK", sequence=1,
+            remaining_usd="50.00", observed_at=observed))[1]
+        self.assertTrue(row["valid"])
+        self.assertEqual(self.claim(a, row["snapshot_id"])[0], 204)
+        b = self.worker("bob")
+        self.assertEqual(self.claim(b, self.snapshot(b))[0], 200)
+        self.assertIsNone(self.state()["reports"][0]["starting_usd"])
+
     def test_unsafe_candidate_cannot_reach_gitlab(self):
         w = self.worker()
         self.select(scenario="unsafe")

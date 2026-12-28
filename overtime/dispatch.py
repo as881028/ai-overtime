@@ -135,13 +135,18 @@ class Dispatch:
             attempt = self.db["attempts"].get(aid) if isinstance(aid, str) else None
             cycles = ({attempt["cycle_id"]} if attempt and attempt["worker_id"] == w["worker_id"]
                       and attempt["period_id"] == self.period else set())
-        for cid in cycles:
+        for cid in sorted(cycles):
             cycle = self.db["cycles"][cid]
             if cycle["period_id"] != self.period or not cycle["started_at"] <= self.ts <= cycle["deadline"]:
                 continue
             if valid:
+                if not cycle["started_at"] <= row["observed_at"] <= cycle["deadline"]:
+                    continue
                 cycle.get("unreadable", {}).pop(w["subject"], None)
-                self.record_reading(cycle, row, join=aid is None and eligible)
+                if aid is None and eligible:
+                    row.setdefault("claim_cycles", []).append(cid)
+                    cycle["balances"].setdefault(w["subject"], row["remaining_usd"])
+                self.record_reading(cycle, row)
             else:
                 cycle.setdefault("unreadable", {})[w["subject"]] = True
         return 200, dict(snapshot_id=sid, valid_until=row["valid_until"],
@@ -158,10 +163,8 @@ class Dispatch:
         return (snapshot["observed_at"], snapshot["received_at"]) >= (
             previous["observed_at"], previous["received_at"])
 
-    def record_reading(self, cycle, snapshot, *, join):
+    def record_reading(self, cycle, snapshot):
         subject = snapshot["subject"]
-        if join:
-            cycle["balances"].setdefault(subject, snapshot["remaining_usd"])
         if subject not in cycle["balances"]:
             return
         refs = cycle.setdefault("last_readings", {})
@@ -234,11 +237,15 @@ class Dispatch:
         for wid, w in self.db["workers"].items():
             if not w["ready"] or not w["idle"]:
                 continue
+            snapshot = self.current_snapshot(w)
+            if not snapshot or not snapshot.get("claim_cycles"):
+                continue
             funds = self.balance(w)
             if funds <= 0:
                 continue
             for j in self.eligible_jobs(w):
-                self.record_reading(self.db["cycles"][j["cycle_id"]], self.current_snapshot(w), join=True)
+                if j["cycle_id"] not in snapshot["claim_cycles"]:
+                    continue
                 jid = j["job_id"]
                 jobs[jid] = j
                 candidates.setdefault(jid, []).append((funds, w.get("last_claim", ""), wid))
@@ -284,6 +291,8 @@ class Dispatch:
                 c["needs_round"] = False
                 j["repair_count"] = c["repair_count"] = len(issue["rounds"])
         aid = uid("attempt")
+        # Keep the reading for this lease, never for another claim.
+        self.db["snapshots"][w["snapshot_id"]].pop("claim_cycles")
         w.update(last_claim=self.ts)
         repo["epoch"] += 1
         a = dict(attempt_id=aid, run_id=uid("run"), generation=self.meta["generation"],
