@@ -1,0 +1,78 @@
+# 04　中央服務 API 契約
+
+[AI 加班系統 V1.0](../README.md)　/　[上一章 · 資料模型與一致性](03-database.md)　/　[下一章 · Ubuntu Worker 與任務交接](05-worker.md)
+
+## 適用範圍
+
+本章定義平台自有的 HTTPS API，建議前綴為 `/api/v1`。路徑供公司內部實作採用。DPS、額度指令和公司 Gateway 均在此契約之外，不假設存在中央查詢個人額度的 API。
+
+管理員使用後台授權，裝置使用註冊後的可撤銷身分。服務端從身分決定部門、允許的專案及可操作的 Worker。禁止僅憑請求中的 user_id 或 worker_id 代替授權。所有會建立工作或改變狀態的請求攜帶 `Idempotency-Key`。同一身分、操作與鍵重送相同內容，回傳原收據。內容不同回 409。
+
+## Worker 介面
+
+| 方法與路徑 | 輸入與處理 | 成功結果 |
+|---|---|---|
+| POST /workers/register | 一次性註冊碼、裝置識別、版本、能力。原子消耗註冊碼 | 201，Worker ID、綁定與可撤銷裝置授權 |
+| POST /workers/heartbeat | 版本、閒置、可用資源、授權狀態、目前工作 | 200，停止旗標、政策版本、是否進入派工準備 |
+| POST /quota-snapshots | 本機查詢結果、時間、週期及狀態。失敗時餘額為 null | 200，snapshot_id、接收時間、有效期限與可否配對。不上傳 CLI 原始輸出 |
+| POST /leases/claim | Worker 狀態、有效快照 ID，長輪詢 | 200，唯一執行權與規格。無工作回 204 |
+| POST /leases/{attempt_id}/renew | epoch、進度、快照 ID、階段 | 200，新期限或停止指示。失敗不得自行延長 |
+| POST /attempts/{attempt_id}/checkpoints | epoch、基準版本、階段、檔案清單與摘要 | 201，完整性檢查成功才回 checkpoint_id |
+| POST /attempts/{attempt_id}/result | epoch、結果類型、證據參照、必要時附檢查點與成果摘要 | 202，已收件，等待後續檢查。不能直接視為驗收通過 |
+| POST /workers/self/pause、POST /workers/self/resume、POST /workers/self/revoke | 僅自己的裝置。停用時關閉模型請求，撤銷後需重新註冊 | 200，生效狀態及原因 |
+
+### 合成範例
+
+電腦查得 83.40 美元。範例只示範平台接收的正規化格式。實際 CLI 欄位、重置時間和有效期限仍未知。
+
+```json
+{
+  "worker_id": "w-07",
+  "pool_id": "sample-pool",
+  "period_id": "sample-week-01",
+  "observed_at": "2026-12-25T12:00:00Z",
+  "sequence": 18,
+  "status": "OK",
+  "remaining_usd": "83.40"
+}
+```
+
+同一張單從驗證階段恢復時的領工回應。範例使用合成識別碼。雜湊、受控檔案參照和模板版本須能由 Worker 依授權取得，不能接受任意遠端執行命令。
+
+```json
+{
+  "job_id": "job-52",
+  "attempt_id": "attempt-02",
+  "repo_id": "repo-12",
+  "epoch": 7,
+  "phase": "VERIFY",
+  "change_id": "change-3",
+  "base_sha": "0123456789abcdef0123456789abcdef01234567",
+  "checkpoint_id": "cp-19",
+  "template_versions": {"VERIFY": 2},
+  "policy_version": 4,
+  "repair_count": 1,
+  "period_id": "sample-week-01",
+  "lease_until": "2026-12-25T12:02:00Z",
+  "deadline": "2026-12-25T13:00:00Z"
+}
+```
+
+## 管理與成果介面
+
+| 操作 | 契約 |
+|---|---|
+| GET /workers、POST /registration-codes | 查詢註冊、在線、額度及錯誤狀態。產生有期限的一次性碼，僅簽發時顯示原值 |
+| POST /repos/sync、GET /repos、PATCH /repos/{id} | 同步可見清單、分頁搜尋、儲存勾選和模板。更新需核對設定版本 |
+| POST /jobs、GET /jobs/{id}、GET /jobs/{id}/events | 全部、指定 Repo、指定 Worker、重跑。查狀態與去識別化事件，可依事件 ID 接續讀取 |
+| POST /controls、GET /controls/{id} | 針對全域、Repo、Worker 或工作執行暫停、急停、取消與恢復。分別回報已要求、已生效與未確認 |
+| GET /prompts、POST /prompts/{id}/versions、PATCH /prompts/{id} | 查閱、建立版本、啟停及切換生效版本 |
+| GET /merge-requests、GET /merge-requests/{id} | 統一查詢 GitLab 狀態、差異摘要、證據與網址 |
+| POST /merge-requests/{id}/review | 以操作者本人額度建立唯讀複審。帶 expected_head_sha，回 202 及追蹤 ID |
+| POST /merge-requests/{id}/revise | 建立附意見的原 MR 修改請求。帶 expected_head_sha、執行時機與理由，回 202 及追蹤 ID |
+| GET /reports、GET /settings、PATCH /settings | 彙總週／月／趨勢、排程和部門參數。寫入時核對版本並稽核 |
+| POST /gitlab/events | 驗證來源與事件 ID，去重後向 GitLab 核對最新狀態。實際接法待 [I07](14-company-integration.md) 確認 |
+
+## 失敗契約
+
+錯誤回應包含 `code`、`request_id`、`retryable` 和不含機密的說明。401 表示需重新驗證，403 表示授權不足或已撤銷，409 表示版本、執行權或狀態衝突，422 表示資料不完整，429 或 503 表示稍後重試。只有未生效且可安全重送的操作可以退避重試。遇到逾期、撤銷或急停，Worker 立即禁止新推論。網路結果不明時先以原鍵查證，禁止盲目重送付費請求。

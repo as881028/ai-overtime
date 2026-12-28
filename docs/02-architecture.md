@@ -1,0 +1,87 @@
+# 02　架構與資料流
+
+[AI 加班系統 V1.0](../README.md)　/　[上一章 · 產品範圍與決策](01-product-spec.md)　/　[下一章 · 資料模型與一致性](03-database.md)
+
+## 部署邊界
+
+中央服務統一決定誰做哪一張單，計算和模型呼叫由員工電腦執行。個人電腦只主動連線至公司服務。中央不開遠端 Shell，也不把員工電腦當作共用 CI Runner。
+
+```mermaid
+flowchart TB
+    subgraph Hub["部門伺服器 · Docker Compose"]
+        UI["管理後台"] --> API["中央 API"]
+        API <--> DB[("PostgreSQL")]
+        SCH["Scheduler"] <--> DB
+        API <--> Store["交接檔及驗收證據"]
+        API --> Bot["發佈 Bot"]
+    end
+    subgraph Host["已註冊的 Ubuntu 工作站"]
+        Worker["Worker"] --> Quota["本機額度查詢"]
+        Worker --> DPS["DPS CLI 與既有瀏覽器"]
+        DPS -->|"主機記憶體"| Proxy["Local AI Proxy"]
+        Worker -->|"執行權與限制"| Proxy
+        Worker -->|"啟動與回收"| Box["受限容器 · OpenCode"]
+        Box -->|"限定任務的請求"| Proxy
+    end
+    Worker <-->|"主動領工、回報與交接"| API
+    Proxy -->|"公司授權"| Gateway["公司 AI Gateway"]
+    GitLab["GitLab 業務專案"] -->|"唯讀取碼"| Worker
+    API --> CI["隔離的 GitLab CI 驗證專案"]
+    CI -->|"回報並供中央核對"| API
+    Bot -->|"建立或更新 MR"| GitLab
+    UI -->|"跳轉審查"| GitLab
+```
+
+## 一份成果如何到達 GitLab
+
+```mermaid
+sequenceDiagram
+    participant W as Ubuntu Worker
+    participant S as 中央平台
+    participant A as 本機 CLI 與代理
+    participant C as OpenCode 容器
+    participant V as 獨立 CI
+    participant G as GitLab
+    W->>A: 派工前確認授權，查詢本週額度
+    W->>S: 回報餘額與能力，等待指派
+    S-->>W: 任務、基準版本、模板、租約
+    W->>C: 固定基準，建立優化 Session
+    C->>A: 透過代理請求核准的模型
+    C-->>W: 候選差異與本機證據
+    W->>S: 保存可恢復的檢查點
+    alt 本機仍有額度
+        W->>C: 新 Session 驗證候選
+        W->>S: 回報獨立驗證結果
+    else 本機額度不足
+        S->>S: 結束舊租約，轉派驗證或等待
+    end
+    opt 已收到有效的獨立驗證通過結果
+        S->>V: 在指定基準重建候選並重測
+        V-->>S: 候選 SHA、驗收規則版本及結果
+        alt 通過且版本、授權仍有效
+            S->>G: Bot 推送相同提交，建立或更新 MR
+            G-->>S: MR 編號與網址
+        else 發現回歸或版本變動
+            S->>S: 分類為修復、重驗或等待
+        end
+    end
+```
+
+轉派時第二台工作機從已保存階段恢復。它使用自己的身分、額度及新 Session。發佈不需要第一台電腦持續在線。
+
+## 元件與責任
+
+| 元件 | 建議實作 | 可信來源 |
+|---|---|---|
+| Web | React、TypeScript | 已授權的管理員操作，服務端再檢查權限 |
+| API、Scheduler | Python、FastAPI、同一份服務映像分角色啟動 | 資料庫中的選取、排程、租約、停止與發佈紀錄 |
+| PostgreSQL、Storage | 交易保存狀態，受控檔案儲存保存大型產物 | 檔案摘要、大小、版本與不可變參照 |
+| Worker | Go 常駐程式、Ubuntu 使用者服務、一次性容器 | 本機已核准的執行設定與中央租約 |
+| Local AI Proxy | Worker 內部元件 | 只接受當前工作容器授權，對外只轉送核准的模型請求 |
+| GitLab CI 與 Bot | 受保護驗證專案、隔離 Runner、分離寫入身分 | GitLab 的提交、Pipeline 和 MR 狀態 |
+
+## 三個不能混淆的狀態
+
+1. **Ubuntu 仍登入、TSSO 有效、Token 可用**各自獨立。CLI 開瀏覽器後仍可能要求重新驗證。
+2. **本機餘額、中央派工估算、實際模型費用**來源不同。中央只用有效回報安排工作，不能承諾已在 Gateway 預留額度。
+3. **Worker 說完成、新 Session 通過、獨立 CI 通過**各自留證。發佈只採用對應同一最終版本的證據。
