@@ -103,7 +103,6 @@ async function smoke() {
     const registrationDone = once(registration, "exit");
     registration.stdin.end(code + "\n");
     assert.equal((await registrationDone)[0], 0);
-    python("worker", ["--state", workspace, "run", "--interval", "0.4"]);
     await click("立即更新");
     await nav("工作機");
     await visible("browser-worker");
@@ -168,11 +167,17 @@ async function smoke() {
     await dialog.locator("textarea").fill("恢復測試");
     await submit("確認解除限制");
     await click("啟動全部");
-    await visible("中央派工範圍");
+    await visible("新增派工範圍");
     await button("確認啟動工作").click();
     await page.getByRole("heading", {name:"工作", exact:true}).waitFor();
-    await click("search-api");
+    await click("啟動全部");
+    await visible("沿用既有工作");
+    await visible("原計費人／規則");
+    assert.equal(await button("確認啟動工作").count(), 0);
+    await dialog.getByRole("button", {name: /^job-/}).click();
     await visible("即時日誌");
+    python("worker", ["--state", workspace, "run", "--interval", "0.4"]);
+    console.log("PASS repeated start shows original payer, cycle and job link");
     await dialog.getByText("已完成", {exact:true}).waitFor({timeout:55000});
     assert.ok(await dialog.locator(".event").count() >= 2);
     await close();

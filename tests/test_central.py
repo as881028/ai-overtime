@@ -756,6 +756,41 @@ class CentralTests(unittest.TestCase):
         self.assertEqual(len(detail["history"]), 4)
         self.assertCountEqual(current[0]["cycle_ids"], [h["cycle_id"] for h in detail["history"]])
 
+    def test_manual_preview_distinguishes_reused_payer_and_new_target(self):
+        self.select()
+        a, b = self.worker("alice"), self.worker("bob")
+        original = self.start(worker_id=a.state["worker_id"])
+        body = dict(action="run", mode="now", worker_id=b.state["worker_id"])
+        preview = self.api("/action-previews", body)
+        self.assertNotEqual(preview["payer"], "bob")
+        self.assertFalse(preview["new_repos"])
+        self.assertEqual(preview["reused"][0]["job_id"], original)
+        self.assertEqual(preview["reused"][0]["payer"], "alice")
+        self.select("reports")
+        mixed = self.api("/action-previews", body)
+        self.assertEqual(mixed["new_repos"], ["reports"])
+        self.assertEqual(mixed["payer"], "bob")
+        payload = dict(body, preview_id=mixed["preview_id"])
+        receipt = self.api("/jobs", payload)
+        self.assertEqual(receipt, self.api("/jobs", payload))
+        self.assertEqual(receipt["reused_job_ids"], [original])
+        self.assertEqual(len(receipt["job_ids"]), 2)
+        self.assertEqual(b.step(), "QUEUED")
+        self.assertEqual(b.client.claims[0]["repo_id"], "reports")
+        self.assertEqual(a.step(), "QUEUED")
+        self.assertEqual(a.client.claims[0]["job_id"], original)
+
+    def test_reuse_preview_cannot_turn_into_new_charge(self):
+        self.select()
+        w = self.worker()
+        jid = self.start()
+        body = dict(action="run", repo_id="search-api", mode="now")
+        preview = self.api("/action-previews", body)
+        self.drain(w, jid)
+        with self.assertRaises(Problem):
+            self.api("/jobs", dict(body, preview_id=preview["preview_id"]))
+        self.assertEqual(len(self.state()["jobs"]), 1)
+
     def test_unsafe_candidate_cannot_reach_gitlab(self):
         w = self.worker()
         self.select(scenario="unsafe")

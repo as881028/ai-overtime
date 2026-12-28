@@ -178,6 +178,20 @@ class Management:
         return 200, dict(control_version=self.meta["control_version"],
                          stop_id=sid if action != "cancel" else None)
 
+    def reusable_scans(self, action, targets):
+        if action not in ("run", "rerun"):
+            return []
+        reused = []
+        for j in self.active_jobs():
+            if j["kind"] != "scan" or j["repo_id"] not in targets:
+                continue
+            worker = self.worker_for(j["requested_worker"])
+            reused.append(dict(job_id=j["job_id"], repo_id=j["repo_id"],
+                               worker_id=j["requested_worker"], cycle_id=j["cycle_id"],
+                               deadline=j["deadline"], period_id=self.db["cycles"][j["cycle_id"]]["period_id"],
+                               payer=worker["subject"] if worker else "沿用中央配對規則"))
+        return sorted(reused, key=lambda j: j["repo_id"])
+
     def preview(self, actor, data):
         action = data["action"]
         mode = data.get("mode", "now")
@@ -231,12 +245,20 @@ class Management:
         pid = uid("preview")
         payer = actor if (action in ("review", "revise") or original_mr) and not scheduled else (
             worker["subject"] if data.get("worker_id") else "依各工作機本人當週額度配對")
+        reused = self.reusable_scans(action, targets)
+        already = {j["repo_id"] for j in reused}
+        new_repos = [rid for rid in targets if rid not in already]
+        if not new_repos:
+            payer = "沿用既有工作，不新增計費授權"
         visible = dict(preview_id=pid, payer=payer, period_id=billing(start)[0],
+                       reused=reused, new_repos=new_repos,
                        deadline=iso(end), expires_at=iso(expiry), cycle_id=cid, scope=list(targets),
                        repair_chain_id=repair_id, original_head=original_mr["head_sha"] if original_mr else None)
         self.db["previews"][pid] = dict(**visible, actor=actor, payload=data, targets=targets,
             version=self.meta["control_version"], generation=self.meta["generation"],
             settings_version=self.settings["version"], start=iso(start))
+        if not new_repos:
+            visible.update(cycle_id=None, period_id=None, deadline=None)
         return 201, visible
 
     def submit(self, data, actor, route):
@@ -252,8 +274,12 @@ class Management:
             require(old and p["repair_chain_id"], "缺少原修復鏈")
             expected = "/repair-chains/" + p["repair_chain_id"] + "/reopen"
         require(route == expected, "請求動作不符")
+        reused = p.get("reused", [])
+        reused_ids = [j["job_id"] for j in reused]
         if "job_ids" in p:
-            return 200, dict(job_ids=p["job_ids"])
+            return 200, dict(job_ids=p["job_ids"], reused_job_ids=reused_ids)
+        require(self.reusable_scans(action, p["targets"]) == reused,
+                "工作已改變，請重新預覽派工範圍")
         require(p["expires_at"] > self.ts and self.meta["generation"] == p["generation"]
                 and self.settings["version"] == p["settings_version"]
                 and p["version"] == self.meta["control_version"] and not self.stopped(new=True),
@@ -284,4 +310,4 @@ class Management:
             ids.append(self.queue(repo, cycle, actor, kind,
                        body.get("worker_id"), mr, body.get("reason", ""), chain))
         p["job_ids"] = ids
-        return 202, dict(job_ids=ids)
+        return 202, dict(job_ids=ids, reused_job_ids=reused_ids)

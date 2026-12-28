@@ -71,23 +71,38 @@ export async function preview(payload) {
   try {
     const p = await api("/action-previews", request);
     if (!view.dialog.open) return;
-    const scope = Array.isArray(p.scope) ? p.scope.map(repo).join("、") : p.scope;
+    const scope = p.new_repos.map(repo).join("、");
+    const onlyExisting = !p.new_repos.length;
     const item = target ? `${repo(target.repo_id)} !${target.iid}` : job ? repo(job.repo_id) :
       worker_id ? worker(worker_id) : repo_id ? repo(repo_id) : "所有已選專案";
-    view.body.replaceChildren(note((data.mock ? "模擬環境不會產生實際扣款。" : "") + "請確認本次授權的範圍和期限。"),
-      facts([
-        ["操作對象", item], ["中央派工範圍", scope],
+    view.body.replaceChildren(note(onlyExisting ? "所選專案已有工作，保留原指派與計費人。這次不另開工作。" :
+        (data.mock ? "模擬環境不會產生實際扣款。" : "") + "請確認本次授權的範圍和期限。"),
+      ...p.reused.map(j => facts([
+        ["沿用既有工作", repo(j.repo_id)],
+        ["原工作", btn(j.job_id, async () => {
+          const {jobDetail} = await import("./tracking.js");
+          view.close();
+          jobDetail(j.job_id);
+        }, "link")],
+        ["原計費人／規則", j.payer], ["原輪次", mono(j.cycle_id)],
+        ["目前狀態", j.deadline <= data.now ? "原期限已過，等待下次排程" :
+          data.jobs.find(row => row.job_id === j.job_id)?.reason || "保留原派工安排"],
+        ["原截止時間", date(j.deadline, "full")],
+      ])),
+      ...(onlyExisting ? [] : [facts([
+        ["操作對象", item], ["新增派工範圍", scope],
         ["扣款對象／規則", p.payer], ["執行方式", request.mode === "scheduled" ? "下次排程" : "立即執行"],
         ["輪次", mono(p.cycle_id)], ["計費週期", p.period_id], ["截止時間", date(p.deadline, "full")],
         ["預覽有效至", date(p.expires_at, "full")],
         ...(target || p.original_head ? [["來源版本", mono(target?.head_sha || p.original_head)]] : []),
         ...(request.reason ? [["理由", request.reason]] : []),
-      ]), mute(`時間以 ${data.settings.timezone} 顯示。逾期須重新預覽。`));
+      ])]), mute(`時間以 ${data.settings.timezone} 顯示。逾期須重新預覽。`));
     const endpoint = mr_id ? `/merge-requests/${path(mr_id)}/${action}` :
       action === "reopen" ? `/repair-chains/${path(p.repair_chain_id)}/reopen` : "/jobs";
-    view.submit("確認" + labels[action], async () => {
+    view.submit(onlyExisting ? "查看既有工作" : "確認" + labels[action], async () => {
       const receipt = await api(endpoint, {...request, preview_id: p.preview_id});
-      done(view, "已受理" + (receipt.job_ids?.length ? ` · ${receipt.job_ids.length} 筆工作` : ""));
+      const kept = receipt.reused_job_ids.length;
+      done(view, `新增 ${receipt.job_ids.length - kept} 筆工作` + (kept ? `，沿用 ${kept} 筆` : ""));
       document.querySelectorAll("dialog").forEach(d => d.close());
       location.hash = "jobs";
     }, "primary", "play");
