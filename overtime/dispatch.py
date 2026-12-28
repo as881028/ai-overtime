@@ -197,6 +197,10 @@ class Dispatch:
         repo, c = self.db["repos"][j["repo_id"]], self.current_change(j)
         if not self.check_scope(j, c):
             return 204, None
+        if j.pop("resume_on_claim", False):
+            self.begin_edit(j)
+            if j["state"] != "QUEUED":
+                return 204, None
         if j["phase"] in ("OPTIMIZE", "REPAIR"):
             issue = self.ensure_chain(j, c)
             if j["phase"] == "REPAIR" and c.get("needs_round"):
@@ -244,9 +248,8 @@ class Dispatch:
             if not remote or remote["state"] != "opened" or remote["head_sha"] != j["previous_sha"]:
                 self.set_phase(j, j["phase"], "CANCELLED", "MR 已改變，請重新發起")
                 return False
-        elif any(m["repo_id"] == j["repo_id"] and m["module"] == c["module"]
-                 and m["state"] == "opened" for m in self.db["mrs"].values()):
-            self.next_change(j, "SKIPPED", "已有開啟中的 MR")
+        elif self.covered(j["repo_id"], c["module"]):
+            self.next_change(j, "SKIPPED", "已有開啟或待核對的 MR")
             return False
         return True
 
@@ -364,13 +367,43 @@ class Dispatch:
         a["sequence"] = seq
         return 201, dict(checkpoint_id=cp, digest=h)
 
+    def interrupted(self, j, a, code):
+        # A durable upload may be newer than the last receipt seen by the Worker.
+        # Only consume evidence uploaded by this lease, while it was valid.
+        cp = self.db["checkpoints"].get(j.get("checkpoint_id"))
+        call = self.db["calls"].get(a.get("call_id"))
+        if (cp and cp["attempt_id"] == a["attempt_id"] and a["generation"] == self.meta["generation"]
+                and a["epoch"] == self.db["repos"][j["repo_id"]]["epoch"]
+                and cp["created_at"] < min(a["deadline"], a["lease_until"])):
+            try:
+                result = self.validated_result(j, a, cp, a)
+            except Problem:
+                code = "INVALID_RESPONSE"
+                j["checkpoint_id"] = None
+            else:
+                self.accept_result(j, a, result)
+                return
+        # Limit charged retries even for errors newly introduced by a Worker.
+        if (call and call["state"] == "ended") or code in (
+                "RUNNER_ERROR", "RUNNER_TIMEOUT", "INVALID_RESPONSE", "CHECKPOINT_CORRUPT", "ERROR"):
+            j["retries"] += 1
+            if j["retries"] > 2:
+                self.release(j, "執行環境連續失敗，請檢查後人工重跑", "FAILED")
+                return
+            j["retry_after"] = iso(self.now + timedelta(seconds=2**j["retries"]))
+        self.release(j, "租約到期" if code == "EXPIRED" else "等待安全交接")
+
     def finish(self, j, a, data):
         cp = must(self.db["checkpoints"], data["checkpoint_id"])
+        self.accept_result(j, a, self.validated_result(j, a, cp, data))
+        return 202, dict(state=j["state"], job_id=j["job_id"])
+
+    def validated_result(self, j, a, cp, data):
         call = self.db["calls"].get(a["call_id"])
         require(cp["attempt_id"] == a["attempt_id"] and j["checkpoint_id"] == cp["checkpoint_id"]
                 and cp["digest"] == digest(cp["result"]) and call and call["state"] == "ended"
                 and data["session_id"] == a["session_id"] and data["revision_id"] == a["revision_id"],
-                "缺少有效交付證據")
+                "缺少有效交付證據", "INVALID_RESPONSE")
         result = cp["result"]
         c = self.current_change(j)
         if a["phase"] in ("VERIFY", "REVIEW"):
@@ -380,8 +413,7 @@ class Dispatch:
                     and result["patch"] == c["patch"] and v.get("base_sha") == j["base_sha"]
                     and v.get("candidate_sha") == c["candidate_sha"]
                     and v.get("revision_id") == c["revision_id"],
-                    "驗證版本不符")
+                    "驗證版本不符", "INVALID_RESPONSE")
             if result["verdict"] == "pass":
                 require(runner.evidence_ok(self.task_data(j), v), "驗證不足", "INVALID_RESPONSE")
-        self.accept_result(j, a, result)
-        return 202, dict(state=j["state"], job_id=j["job_id"])
+        return result

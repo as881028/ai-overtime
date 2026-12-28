@@ -17,6 +17,11 @@ class Workflow:
         self.db["cycles"][cycle_id] = cycle
         return cycle
 
+    def covered(self, repo_id, module):
+        # A changed or unconfirmed source is still an open review until proven closed.
+        return any(m["repo_id"] == repo_id and m["module"] == module
+                   and m["state"] not in ("merged", "closed") for m in self.db["mrs"].values())
+
     def queue(self, repo, cycle, actor, kind="scan", worker_id=None, mr=None, reason="", chain=None):
         rid = repo["repo_id"]
         require(repo["selected"] and repo["available"] and repo["enabled_steps"],
@@ -56,9 +61,8 @@ class Workflow:
             key = digest([rid, repo["target_branch"], module, plan["kind"]])
             if chain and chain["issue_key"] != key:
                 continue
-            if not mr and any(m["repo_id"] == rid and m["module"] == module and
-                              m["state"] == "opened" for m in self.db["mrs"].values()):
-                self.event("已有開啟中的 MR，略過 " + module, j)
+            if not mr and self.covered(rid, module):
+                self.event("已有開啟或待核對的 MR，略過 " + module, j)
                 continue
             previous = self.db["issues"].get(key)
             if previous and previous["blocked"] and kind != "review":
@@ -76,10 +80,11 @@ class Workflow:
         phase = {"review": "REVIEW", "revise": "OPTIMIZE"}.get(kind, "ANALYZE")
         if j["changes"]:
             j["module"] = j["changes"][0]["module"]
+            # A revision may resume a submitted candidate. Wait for an eligible
+            # claim before restoring it, especially for a future scheduled cycle.
+            self.set_phase(j, phase)
             if phase == "OPTIMIZE":
-                self.begin_edit(j)
-            else:
-                self.set_phase(j, phase)
+                j["resume_on_claim"] = True
         else:
             self.set_phase(j, phase, "COMPLETED", "所有範圍已處理或等待人工核對")
         return jid
@@ -388,7 +393,7 @@ class Workflow:
         for j in self.active_jobs():
             a = self.db["attempts"].get(j.get("attempt_id"))
             if a and (a["lease_until"] <= self.ts or a["deadline"] <= self.ts):
-                self.release(j, "租約到期")
+                self.interrupted(j, a, "EXPIRED")
             if j.get("operation_id") or self.ts < j["deadline"] or self.locked(j):
                 continue
             if j["kind"] != "scan":

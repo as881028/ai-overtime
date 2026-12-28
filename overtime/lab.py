@@ -275,6 +275,8 @@ class Lab:
                 return current
             existing = project.check_source(task)
             if not existing:
+                _require(not any(m["module"] == task["module"] and m["state"] == "opened"
+                                 for m in state["mrs"].values()), "OPEN_MR_ALREADY_COVERS_MODULE")
                 iid = len(state["mrs"]) + 1
                 branch = f'ai-overtime/{_id(task["job_id"])}/{cid}'
                 module = task["module"]

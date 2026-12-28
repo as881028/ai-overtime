@@ -51,20 +51,7 @@ class Service(Context, Management, Workflow, Dispatch, Views):
             return self.checkpoint(j, a, data)
         if action == "result":
             return self.finish(j, a, data)
-        # Bounded infrastructure retries; an interrupted session cannot drain a whole week.
-        code = data.get("reason")
-        if code in ("ACTIVE", "PAUSED") and data.get("checkpoint_id"):
-            # A complete result was already uploaded before the employee returned.
-            # Use the exact same evidence checks as an explicit result submission.
-            return self.finish(j, a, dict(checkpoint_id=data["checkpoint_id"],
-                                          session_id=a["session_id"], revision_id=a["revision_id"]))
-        if code in ("RUNNER_ERROR", "RUNNER_TIMEOUT", "INVALID_RESPONSE", "CHECKPOINT_CORRUPT", "ERROR"):
-            j["retries"] += 1
-            if j["retries"] > 2:
-                self.release(j, "執行環境連續失敗，請檢查後人工重跑", "FAILED")
-                return 202, dict(state=j["state"])
-            j["retry_after"] = iso(self.now+timedelta(seconds=2**j["retries"]))
-        self.release(j, "等待安全交接")
+        self.interrupted(j, a, data.get("reason"))
         return 202, dict(state=j["state"])
 
     def admin_get(self, path, query, actor):

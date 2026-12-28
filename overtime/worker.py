@@ -338,10 +338,13 @@ class Worker:
             if not self.state.get("paused"):
                 raise RequestError("NOT_PAUSED")
             hb = self._heartbeat("PAUSED")
-            self.client.post("/workers/self/resume", {
-                "generation": hb["generation"], "expected_control_version": hb["control_version"],
-                "expected_stop_id": hb["stop_id"],
-            })
+            # A previous resume may have committed before its reply was lost.
+            # Reconcile only the local pause. Department stops remain independent.
+            if hb["stop_id"] is not None:
+                self.client.post("/workers/self/resume", {
+                    "generation": hb["generation"], "expected_control_version": hb["control_version"],
+                    "expected_stop_id": hb["stop_id"],
+                })
             self.state.pop("paused", None)
             self._record("RESUMED")
             (self.root / "pause").unlink(missing_ok=True)

@@ -421,6 +421,126 @@ class CentralTests(unittest.TestCase):
         first_repair = next(a for a in self.api("/jobs/"+first)["attempts"] if a["phase"]=="REPAIR")
         self.assertTrue(first_repair["round_id"])
 
+    def test_invalid_worker_profile_cannot_drain_the_account(self):
+        self.select()
+        w = self.worker()
+        jid = self.start()
+        w.step()
+        w.step()
+        self.app.tick()
+        original = w.runner
+        def incompatible(*args):
+            result = original(*args)
+            result["validation"]["profile"] = "old-profile"
+            return result
+        w.runner = incompatible
+        for _ in range(6):
+            w.step()
+            self.now += timedelta(seconds=10)
+            self.app.tick()
+        details = self.api("/jobs/"+jid)
+        self.assertEqual(details["job"]["state"], "FAILED")
+        self.assertEqual(details["job"]["amount_usd"], "5.00")
+        self.assertFalse(self.state()["mrs"])
+
+    def test_resume_recovers_lost_ack_without_undoing_global_stop(self):
+        from overtime.client import RequestError
+        w = self.worker()
+        self.assertEqual(w.pause(), "PAUSED")
+        post = w.client.post
+        def lose_ack(path, body, **kwargs):
+            answer = post(path, body, **kwargs)
+            if path == "/workers/self/resume":
+                raise RequestError("OFFLINE")
+            return answer
+        w.client.post = lose_ack
+        with self.assertRaisesRegex(RequestError, "OFFLINE"):
+            w.resume()
+        w.client.post = post
+        self.api("/controls", dict(action="stop", scope="global", target_id="*"))
+        self.assertEqual(w.resume(), "RESUMED")
+        self.assertEqual(w.step(), "STOPPED")
+        self.assertEqual(len(self.state()["stops"]), 1)
+
+    def test_lost_checkpoint_ack_during_revision_charges_optimization_once(self):
+        self.select()
+        w = self.worker()
+        self.drain(w, self.start())
+        mr = self.state()["mrs"][0]
+        jid = self.start(action="revise", mr_id=mr["id"], expected_head_sha=mr["head_sha"],
+                         reason="模擬收件後斷線")
+        self.lose_checkpoint(w)
+        self.app.tick()
+        details = self.drain(w, jid)
+        self.assertEqual(details["job"]["state"], "COMPLETED")
+        self.assertEqual(details["job"]["amount_usd"], "2.00")
+        self.assertEqual(self.state()["mrs"][0]["iid"], mr["iid"])
+        self.assertNotEqual(self.state()["mrs"][0]["head_sha"], mr["head_sha"])
+
+    def lose_checkpoint(self, w, disconnected=False):
+        from overtime.client import RequestError
+        post = w.client.post
+        def lose_ack(path, body, **kwargs):
+            reply = post(path, body, **kwargs)
+            if path.endswith("/checkpoints"):
+                if disconnected:
+                    w.mocks["network"] = False
+                raise RequestError("OFFLINE")
+            return reply
+        w.client.post = lose_ack
+        self.assertEqual(w.step(), "OFFLINE")
+        w.client.post = post
+
+    def test_lease_expiry_recovers_complete_checkpoint_before_new_claim(self):
+        self.select()
+        w = self.worker()
+        jid = self.start()
+        w.step()
+        self.lose_checkpoint(w, disconnected=True)
+        self.now += timedelta(seconds=130)
+        self.app.tick()
+        result = self.drain(self.worker("bob"), jid)
+        self.assertEqual(result["job"]["amount_usd"], "3.00")
+        self.assertEqual(len(self.state()["mrs"]), 1)
+
+    def test_revise_cancelled_after_delivery_waits_for_next_scheduled_claim(self):
+        self.select()
+        w = self.worker()
+        self.drain(w, self.start())
+        mr = self.state()["mrs"][0]
+        request = dict(action="revise", mr_id=mr["id"], expected_head_sha=mr["head_sha"],
+                       reason="檢查原修訂")
+        jid = self.start(**request)
+        self.assertEqual(w.step(), "WAITING")
+        self.api("/controls", dict(action="cancel", scope="job", target_id=jid))
+        scheduled = self.start(mode="scheduled", **request)
+        self.assertFalse(self.app.tick())
+        self.assertEqual(w.step(), "IDLE")
+        self.assertEqual(self.api("/jobs/"+scheduled)["job"]["state"], "QUEUED")
+        self.now += timedelta(minutes=2)
+        self.app.tick()
+        result = self.drain(self.worker("bob"), scheduled)
+        self.assertEqual(result["job"]["state"], "COMPLETED")
+        self.assertEqual(result["job"]["amount_usd"], "1.00")
+        self.assertEqual(self.state()["mrs"][0]["iid"], mr["iid"])
+        self.assertNotEqual(self.state()["mrs"][0]["head_sha"], mr["head_sha"])
+
+    def test_stale_mr_still_reserves_scope_without_blocking_other_modules(self):
+        self.select()
+        w = self.worker()
+        self.drain(w, self.start())
+        mr = self.state()["mrs"][0]
+        with self.app.lab._project("search-api") as project:
+            project.git("update-ref", "refs/heads/"+mr["branch"], mr["base_sha"], mr["head_sha"])
+        self.assertEqual(self.api("/gitlab/events", dict(id=mr["id"]))["state"], "stale")
+        job = self.start()
+        self.assertEqual(self.drain(w, job)["job"]["amount_usd"], "0.00")
+        self.select(enabled_steps=["BUG_FIX", "MEMORY"])
+        details = self.drain(w, self.start())
+        self.assertEqual([c["module"] for c in details["changes"]], ["report"])
+        remote = self.app.lab.list_mrs("search-api")
+        self.assertCountEqual([m["module"] for m in remote], ["sort", "report"])
+
     def test_unsafe_candidate_cannot_reach_gitlab(self):
         w = self.worker()
         self.select(scenario="unsafe")
