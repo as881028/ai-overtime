@@ -844,19 +844,36 @@ class CentralTests(unittest.TestCase):
 
     def test_account_report_reconciles_actual_costs_without_double_count(self):
         self.select()
-        self.start()
+        jid = self.start()
         a = self.worker("first", remaining_usd="83.40",cost_usd="35.00")
         b = self.worker("second",remaining_usd="19.60",cost_usd="7.25")
         self.assertEqual(a.step(),"QUEUED")
+        self.assertEqual(self.start(), jid)  # another preview reuses the active scan
         self.assertEqual(a.step(),"WAITING")
         self.app.tick()
         self.assertEqual(b.step(),"WAITING")
         while self.app.tick():
             pass
-        report = self.state()["reports"][0]
-        self.assertEqual((report["starting_usd"],report["spent_usd"],report["usage_percent"]),
-                         ("103.00","77.25",75.0))
-        self.assertEqual(report["mr_count"],1)
+        for group in ("cycle", "week", "month"):
+            reports = self.app.request("GET", "/reports", session=self.session, query={"group":group})[1]["reports"]
+            self.assertEqual(len(reports), 1)
+            report = reports[0]
+            self.assertEqual((report["starting_usd"], report["spent_usd"], report["usage_percent"]),
+                             ("103.00", "77.25", 75.0))
+            self.assertEqual(report["mr_count"], 1)
+
+    def test_reusing_a_scan_preserves_a_mixed_batch_with_new_work(self):
+        self.select()
+        jid = self.start()
+        self.select("billing-core")
+        for _ in range(2):
+            data = dict(action="run", mode="now")
+            preview = self.api("/action-previews", data)
+            batch = self.api("/jobs", dict(data, preview_id=preview["preview_id"]))
+            self.assertIn(jid, batch["job_ids"])
+            self.assertEqual(len(set(batch["job_ids"])), 2)
+            self.assertEqual([r["job_count"] for r in self.state()["reports"]], [1, 1])
+
 
     def test_publish_response_lost_then_reconciled(self):
         self.select()

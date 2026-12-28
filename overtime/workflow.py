@@ -12,10 +12,8 @@ class Workflow:
     def new_cycle(self, cycle_id, start, mode, actor):
         end = deadline(start, self.settings, mode == "scheduled")
         require(end > start, "已接近本週額度截止")
-        cycle = dict(cycle_id=cycle_id, mode=mode, started_at=iso(start), deadline=iso(end),
-                     period_id=billing(start)[0], actor=actor, balances={}, scanned=[])
-        self.db["cycles"][cycle_id] = cycle
-        return cycle
+        return dict(cycle_id=cycle_id, mode=mode, started_at=iso(start), deadline=iso(end),
+                    period_id=billing(start)[0], actor=actor, balances={}, scanned=[])
 
     def covered(self, repo_id, module):
         # A changed or unconfirmed source is still an open review until proven closed.
@@ -34,6 +32,9 @@ class Workflow:
                 return old["job_id"]
             if mr and old.get("mr_id") == mr["id"]:
                 raise Problem("PENDING", "此 MR 已有待辦請求")
+        # Only a newly admitted job creates a manual cycle. Repeated clicks
+        # returning an existing scan must not add an empty reporting period.
+        self.db["cycles"][cycle["cycle_id"]] = cycle
         phases = {}
         for prompt in self.db["prompts"].values():
             require(prompt["enabled"], "必要模板已停用，請先恢復")
@@ -99,6 +100,7 @@ class Workflow:
         cycle = self.db["cycles"].get(current)
         if not cycle:
             cycle = self.new_cycle(current, start, "scheduled", "scheduler")
+            self.db["cycles"][current] = cycle
         if self.ts >= cycle["deadline"]:
             return
         if cycle.get("triggered"):
