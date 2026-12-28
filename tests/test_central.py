@@ -1794,6 +1794,44 @@ class CentralTests(unittest.TestCase):
             for report in rows:
                 self.assertEqual((report["starting_usd"], report["remaining_usd"]), ("100.00", "100.00"))
 
+    def test_staggered_retention_does_not_unmask_the_surviving_cycle(self):
+        self.now = datetime(2026, 12, 31, 11, 59, tzinfo=timezone.utc)
+        self.sign_in()
+        self.select()
+        first = self.start()
+        a, b = self.worker("alice"), self.worker("bob")
+        self.snapshot(a, "80.00")
+        self.snapshot(b, "20.00")
+        self.snapshot(self.worker("charlie"), "37.85")
+        self.api("/controls", dict(scope="job", action="cancel", target_id=first))
+        one = self.state()["reports"][0]
+        self.assertEqual(one["starting_usd"], "137.85")
+        self.now += timedelta(days=1, minutes=1)
+        self.app.tick()
+        self.sign_in()
+        self.snapshot(a, "80.00", seq=2)
+        self.snapshot(b, "20.00", seq=2)
+        self.assertEqual([r["starting_usd"] for r in self.state()["reports"]], [None, None])
+        self.now += timedelta(days=179)
+        for _ in range(2):
+            self.app = App(self.home/"hub", self.password, clock=lambda:self.now)
+            self.app.tick()
+            self.sign_in()
+            with self.app.store.transaction() as tx:
+                self.assertEqual(tx["cycles"][one["cycle_id"]]["balances"], {})
+            monthly = self.app.request("GET", "/reports", session=self.session, query={"group":"month"})[1]
+            self.assertEqual([r["cycle_id"] for r in monthly["reports"]], ["2027-01", "2026-12"])
+            for later, earlier in (self.state()["reports"], monthly["reports"]):
+                self.assertTrue(earlier["expired"])
+                self.assertFalse(later["expired"])
+                for field in ("starting_usd", "remaining_usd", "spent_usd", "usage_percent", "last_balance_at"):
+                    self.assertIsNone(later[field], field)
+            self.now += timedelta(hours=6)
+        self.now += timedelta(hours=12)
+        self.app.tick()
+        self.sign_in()
+        self.assertTrue(all(r["expired"] for r in self.state()["reports"]))
+
     def test_unsafe_candidate_cannot_reach_gitlab(self):
         w = self.worker()
         self.select(scenario="unsafe")

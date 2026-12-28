@@ -86,7 +86,7 @@ class Views:
         for cycle in self.db["cycles"].values():
             period = cycle["period_id"]
             subjects = frozenset(cycle["balances"])
-            if len(subjects) > 1:
+            if len(subjects) > 1 and not cycle.get("totals_hidden"):
                 cohorts.add((period, subjects))
             for subject in subjects:
                 memberships[period, subject].add(subjects)

@@ -26,11 +26,20 @@ def prune(ctx):
         # It must never extend the lifetime of cancelled source or job details.
         if call["state"] not in UNRESOLVED and call.get("ended_at",ctx.ts) <= day180:
             db["calls"][key] = None
-    for cycle in db["cycles"].values():
+    # Decide before deleting any membership. Otherwise a protected total
+    # may become visible for the few days until the next cycle also expires.
+    cycles = db["cycles"].values()
+    expiring = {c["period_id"] for c in cycles if c["started_at"] <= day180 and c["balances"]}
+    visible = ctx.visible_cohorts() if expiring else set()
+    for cycle in cycles:
         if cycle["started_at"] <= day180:
             cycle["balances"] = {}
+            cycle.pop("totals_hidden", None)
             cycle.pop("last_readings", None)
             cycle.pop("unreadable", None)
+        elif (cycle["period_id"] in expiring and len(cycle["balances"]) > 1
+              and (cycle["period_id"], frozenset(cycle["balances"])) not in visible):
+            cycle["totals_hidden"] = True
     for oid, op in db["operations"].items():
         if op["state"] in ("blocked","unknown","running","pending"):
             unresolved.add(op["job_id"])
