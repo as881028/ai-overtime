@@ -128,7 +128,7 @@ class Workflow:
             cycle = self.new_cycle(current, start, "scheduled", "scheduler")
             self.db["cycles"][current] = cycle
         self.update_schedule_window(cycle)
-        if self.ts >= cycle["deadline"]:
+        if cycle.get("suppressed") or self.ts >= cycle["deadline"]:
             return
         if cycle.get("triggered"):
             # A prior cycle can still be settling its last call or freezing a

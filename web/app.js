@@ -136,7 +136,7 @@ async function refresh(force = false) {
     if (first) {
       // Monday opens the most recent scheduled review queue, unless a page was explicitly linked.
       const monday = new Date(data.now).toLocaleDateString("en-US", {timeZone:data.settings.timezone, weekday:"short"}) === "Mon";
-      const previous = data.reports.find(r => r.cycle_id === data.last_scheduled_cycle_id) || data.reports.find(r => r.mode === "scheduled");
+      const previous = data.reports.find(r => r.cycle_id === data.last_scheduled_cycle_id);
       if (!location.hash && monday && previous && data.mrs.some(m =>
         m.cycle_ids.includes(previous.cycle_id) && ["opened", "stale"].includes(m.state))) {
         state.reviewCycle = previous.cycle_id;

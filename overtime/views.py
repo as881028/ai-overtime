@@ -82,7 +82,7 @@ class Views:
         groups = defaultdict(list)
         zone = ZoneInfo(self.settings["timezone"])
         for cycle in self.db["cycles"].values():
-            if cycle["started_at"] > self.ts:
+            if cycle["started_at"] > self.ts or (cycle["mode"] == "scheduled" and not cycle.get("triggered")):
                 continue
             key = cycle["cycle_id"]
             if group in ("week", "month"):
@@ -116,7 +116,7 @@ class Views:
                 for cycle in sorted(participating, key=lambda c:c["started_at"]):
                     for subject, sid in cycle.get("last_readings", {}).items():
                         reading = self.db["snapshots"].get(sid)
-                        if reading and reading["observed_at"] >= latest.get(subject, {}).get("observed_at", ""):
+                        if reading and self.newer_reading(reading, latest.get(subject)):
                             latest[subject] = reading
             disclose = bool(latest) and len(latest) == len(balances)
             total = amount(balances.values())
@@ -198,8 +198,7 @@ class Views:
             archived_repairs=archived_repairs,
             generation=self.meta["generation"], control_version=self.meta["control_version"],
             sync_error=self.meta.get("sync_error"), operations=ops,
-            last_scheduled_cycle_id=max((c["cycle_id"] for c in self.db["cycles"].values()
-                if c["mode"]=="scheduled" and c["started_at"]<=self.ts), default=None),
+            last_scheduled_cycle_id=next((r["cycle_id"] for r in reports if r["mode"] == "scheduled"), None),
             settings=self.settings, workers=workers, repos=self.db["repos"].values(),
             steps=[dict(id=k,name=v) for k,v in STEPS.items()],
             prompts=self.db["prompts"].values(), reports=reports, weekly=weekly, events=self.events(),

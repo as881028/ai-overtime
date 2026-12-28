@@ -149,8 +149,11 @@ def _quarantine(ctx):
         worker.update(revoked=True, ready=False, idle=False, reason="STOPPED", snapshot_id=None)
     for repo in ctx.db["repos"].values():
         repo["epoch"] += 1
+    # Keep the original trigger history. Unstarted reservations are cancelled
+    # below, never counted as real runs. Block automatic catch-up of old slots.
     for cycle in ctx.db["cycles"].values():
-        cycle["triggered"] = True
+        if cycle["mode"] == "scheduled" and not cycle.get("triggered") and cycle["started_at"] <= ctx.ts:
+            cycle["suppressed"] = True
     for job in ctx.active_jobs():
         ctx.release(job, "還原後舊執行權已失效", "CANCELLED")
         job.update(checkpoint_id=None, operation_id=None, worker_id=None)

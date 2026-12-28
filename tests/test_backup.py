@@ -58,6 +58,8 @@ class OfflineRecovery(unittest.TestCase):
                                             created_at=iso(self.app.clock()))
             tx["jobs"][job_id]["operation_id"] = "op"
             tx["issues"]["issue"] = dict(rounds=["r1", "r2", "r3"], blocked=True, resolved=False)
+            tx["cycles"]["unstarted"] = dict(cycle_id="unstarted", mode="scheduled",
+                started_at=iso(self.now), deadline=iso(self.now), balances={}, scanned=[], period_id="old")
             tx["events"]["expired"] = dict(created_at="2000-01-01T00:00:00Z")
             tx["mrs"]["test-change"] = dict(published, id="test-change", updated_at=iso(self.app.clock()))
         self.cli("create", self.source, "--backup", self.archive)
@@ -79,6 +81,8 @@ class OfflineRecovery(unittest.TestCase):
             self.assertEqual(tx["jobs"][job_id]["state"], "CANCELLED")
             self.assertTrue(tx["workers"][device["worker_id"]]["revoked"])
             self.assertEqual(len(tx["issues"]["issue"]["rounds"]), 3)
+            self.assertFalse(tx["cycles"]["unstarted"].get("triggered"))
+            self.assertTrue(tx["cycles"]["unstarted"]["suppressed"])
             self.assertIsNone(tx["events"].get("expired"))
         with self.assertRaises(ValueError):
             backup.acknowledge(self.target, old_generation, confirmed=True)

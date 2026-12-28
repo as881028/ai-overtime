@@ -10,7 +10,7 @@
 |---|---|---|
 | 部門與身分 | department_id、user_id、role、billing_subject、revoked_at | 管理員及裝置皆歸屬部門。計費身分的核實方式見 [I03](14-company-integration.md) |
 | 註冊碼、裝置 | code_digest、issued_generation、expires_at、used_at、worker_id、user_id、device_state、last_seen_at、version | 一次性碼只存摘要。不同電腦可對應同一個人，撤銷後憑證失效 |
-| 額度快照 | snapshot_id、worker_id、billing_subject、pool_id、period_id、sequence、observed_at、received_at、remaining_usd、valid_until、status | 依裝置、計費主體、額度池、週期及來源序號去重。同帳號跨裝置比較觀測時間，順序不明時重查 |
+| 額度快照 | snapshot_id、worker_id、billing_subject、pool_id、period_id、sequence、observed_at、received_at、remaining_usd、valid_until、status | 依裝置、計費主體、額度池、週期及來源序號去重。同一裝置依序號更新報表，避免重新校時後回退。同帳號跨裝置比較觀測時間，順序不明時重查 |
 | Repo 與設定 | repo_id、gitlab_project_id、selected、target_branch、enabled_steps、config_version、last_analyzed_sha | 同一 GitLab 實例及專案 ID 唯一，名稱或路徑可變 |
 | Prompt | template_id、version、body、enabled、updated_by | 模板版本不可覆寫，工作建立時固定版本組合 |
 | 排程與控制 | schedule_id、timezone、starts_at、ends_at、enabled、scope、stop_id、stop_state、control_version、updated_by | 每個輪次記錄採用的時區與起訖。停止狀態跨重啟保留 |

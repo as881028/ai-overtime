@@ -100,7 +100,7 @@ class Dispatch:
     def snapshot(self, w, data):
         seq = number(data["sequence"], 1)
         require(seq > w["sequence"], "舊的額度回報", "STALE_SNAPSHOT")
-        # Invalid new readings supersede previous success, including malformed amounts.
+        # A failed reading invalidates dispatch authority, but preserves display history.
         valid = (data.get("subject") == w["subject"] and data.get("pool_id") == "mock"
                  and data.get("period_id") == self.period and data.get("status") == "OK"
                  and self.recent(w) and w["ready"] and w["idle"] and not w["pause_id"])
@@ -121,7 +121,9 @@ class Dispatch:
                    remaining_usd=usd(amount) if valid else None, minimum_usd=usd(minimum) if valid else None,
                    status="OK" if valid else "ERROR")
         self.db["snapshots"][sid] = row
-        w.update(sequence=seq, snapshot_id=sid, last_snapshot_id=sid)
+        w.update(sequence=seq, snapshot_id=sid)
+        if valid:
+            w["last_snapshot_id"] = sid
         eligible = valid and self.balance(w) > 0
         # Non-winners participate too. A final reading may arrive after the
         # job has changed hands, when the old device is no longer eligible.
@@ -133,9 +135,18 @@ class Dispatch:
                 cycle.setdefault("unreadable", {})[w["subject"]] = True
             else:
                 cycle.get("unreadable", {}).pop(w["subject"], None)
-        attempt = self.db["attempts"].get(data.get("attempt_id"))
-        if valid and attempt and attempt["worker_id"] == w["worker_id"] and attempt["period_id"] == self.period:
-            self.record_reading(self.db["cycles"][attempt["cycle_id"]], row)
+        if valid:
+            # Once admitted, the account's last reading is independent of
+            # whether this device could afford a new request or won a lease.
+            active = {j["cycle_id"] for j in self.active_jobs()}
+            attempt = self.db["attempts"].get(data.get("attempt_id"))
+            if attempt and attempt["worker_id"] == w["worker_id"]:
+                active.add(attempt["cycle_id"])
+            for cid in active:
+                cycle = self.db["cycles"][cid]
+                if cycle["period_id"] == self.period:
+                    cycle.get("unreadable", {}).pop(w["subject"], None)
+                    self.record_reading(cycle, row)
         return 200, dict(snapshot_id=sid, valid_until=row["valid_until"],
                          valid=bool(valid), eligible=eligible, received_at=self.ts)
 
@@ -144,13 +155,24 @@ class Dispatch:
         cycle["balances"].setdefault(worker["subject"], snapshot["remaining_usd"])
         self.record_reading(cycle, snapshot)
 
+    @staticmethod
+    def newer_reading(snapshot, previous):
+        # Each heartbeat re-anchors the worker clock. Within one device the
+        # durable sequence, not a sub-second clock offset, orders readings.
+        if not previous:
+            return True
+        if snapshot["worker_id"] == previous["worker_id"]:
+            return snapshot["sequence"] > previous["sequence"]
+        return (snapshot["observed_at"], snapshot["received_at"]) >= (
+            previous["observed_at"], previous["received_at"])
+
     def record_reading(self, cycle, snapshot):
         subject = snapshot["subject"]
-        if subject not in cycle["balances"] or self.ts > cycle["deadline"]:
+        if subject not in cycle["balances"] or not cycle["started_at"] <= self.ts <= cycle["deadline"]:
             return
         refs = cycle.setdefault("last_readings", {})
         previous = self.db["snapshots"].get(refs.get(subject))
-        if not previous or previous["observed_at"] <= snapshot["observed_at"]:
+        if self.newer_reading(snapshot, previous):
             refs[subject] = snapshot["snapshot_id"]
 
     def current_snapshot(self, w):

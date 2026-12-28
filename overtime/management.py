@@ -82,6 +82,7 @@ class Management:
     def patch_settings(self, data):
         s = self.settings
         require(data["version"] == s["version"], "設定已變更，請重新載入")
+        prior_slots = {schedule(self.now, s, future)[0] for future in (False, True)}
         for name, lo, hi in (("weekday",0,6), ("minute",0,59), ("hour",0,23),
                              ("duration_hours",1,168), ("buffer_minutes",1,180)):
             s[name] = number(data.get(name, s[name]), lo, hi)
@@ -100,6 +101,13 @@ class Management:
         s["version"] += 1
         for cycle in self.db["cycles"].values():
             self.update_schedule_window(cycle)
+        slots = {schedule(self.now, s, future)[0] for future in (False, True)}
+        if slots != prior_slots:
+            for job in self.active_jobs():
+                cycle = self.db["cycles"][job["cycle_id"]]
+                if (cycle["mode"] == "scheduled" and not cycle.get("triggered")
+                        and cycle["cycle_id"] not in slots):
+                    self.cancel(job, "原預約時段已變更，請重新預約")
         self.event("更新部門排程與執行設定")
         return 200, s
 

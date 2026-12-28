@@ -1485,6 +1485,113 @@ class CentralTests(unittest.TestCase):
         self.assertEqual(self.api("/jobs/"+first)["job"]["state"], "CANCELLED")
         self.assertEqual(self.api("/jobs/"+second)["job"]["state"], "QUEUED")
 
+    def test_monday_excludes_untriggered_reservation_after_schedule_move(self):
+        self.select()
+        w = self.worker()
+        self.drain(w, self.start())
+        reserved = self.reserve_revision(self.state()["mrs"][0])
+        original = self.api("/jobs/"+reserved)["job"]["cycle_id"]
+        self.select("reports")
+        self.api("/settings", dict(version=1, hour=19, minute=59), "PATCH")
+        self.app.tick()
+        job = next(j for j in self.state()["jobs"] if j["repo_id"] == "reports")
+        self.drain(w, job["job_id"])
+        self.now += timedelta(days=3)
+        self.app.tick()
+        self.sign_in()
+        state = self.state()
+        self.assertEqual(state["weekly"][0]["cycle_id"], job["cycle_id"])
+        self.assertEqual(state["weekly"][0]["opened"], 1)
+        self.assertEqual(state["last_scheduled_cycle_id"], job["cycle_id"])
+        self.assertNotIn(original, [r["cycle_id"] for r in state["reports"]])
+        self.assertEqual(self.api("/jobs/"+reserved)["job"]["state"], "CANCELLED")
+        self.assertEqual(len(state["mrs"]), 2)
+
+    def test_report_keeps_valid_low_readings_before_first_claim(self):
+        self.select()
+        self.now += timedelta(minutes=1)
+        self.app.tick()
+        alice = self.worker("alice")
+        bob = self.worker("bob")
+        self.snapshot(alice, "80.00")
+        self.snapshot(bob, "20.00")
+        self.now += timedelta(seconds=5)
+        self.snapshot(alice, "0.25", seq=2)
+        self.assertEqual(self.state()["reports"][0]["remaining_usd"], "20.25")
+        self.now += timedelta(seconds=5)
+        self.snapshot(alice, "0.00", seq=3)
+        last = iso(self.now)
+        self.assertEqual(self.state()["remaining_usd"], "20.00")
+        self.now += timedelta(days=3)
+        self.app.tick()
+        self.sign_in()
+        for group in ("cycle", "week", "month"):
+            r = self.app.request("GET", "/reports", session=self.session, query={"group":group})[1]["reports"][0]
+            self.assertEqual((r["starting_usd"], r["spent_usd"], r["remaining_usd"]),
+                             ("100.00", "0.00", "20.00"))
+            self.assertEqual(r["last_balance_at"], last)
+        self.assertNotIn("remaining_usd", self.state()["weekly"][0])
+
+    def test_failed_reading_retains_history_but_never_authorizes(self):
+        from overtime.client import RequestError
+        self.select()
+        self.start()
+        w = self.worker()
+        good = self.snapshot(w, "79.00")
+        observed = iso(self.now)
+        self.now += timedelta(seconds=30)
+        bad = self.snapshot(w, "invalid", seq=2)
+        row = self.state()["workers"][0]
+        self.assertEqual((row["remaining_usd"], row["observed_at"]), ("79.00", observed))
+        self.assertFalse(row["quota_valid"])
+        for sid in (good, bad):
+            with self.assertRaises(RequestError):
+                self.claim(w, sid)
+        self.snapshot(w, "0.00", seq=3)
+        row = self.state()["workers"][0]
+        self.assertTrue(row["quota_valid"])
+        self.assertEqual(row["remaining_usd"], "0.00")
+        self.assertEqual(row["observed_at"], iso(self.now))
+        w.revoke()
+        self.assertIsNone(self.state()["workers"][0]["remaining_usd"])
+
+    def test_changed_start_frees_mr_for_a_new_explicit_reservation(self):
+        self.select()
+        self.drain(self.worker(), self.start())
+        mr = self.state()["mrs"][0]
+        old = self.reserve_revision(mr)
+        self.api("/settings", dict(version=1, hour=21), "PATCH")
+        self.assertEqual(self.api("/jobs/"+old)["job"]["state"], "CANCELLED")
+        new = self.reserve_revision(mr)
+        self.assertNotEqual(self.api("/jobs/"+new)["job"]["cycle_id"],
+                            self.api("/jobs/"+old)["job"]["cycle_id"])
+        self.now += timedelta(minutes=1)
+        self.app.tick()
+        self.assertIsNone(self.state()["last_scheduled_cycle_id"])
+        self.assertEqual(self.worker("another").step(), "IDLE")
+        self.now += timedelta(hours=1)
+        self.app.tick()
+        self.assertEqual(self.state()["last_scheduled_cycle_id"], self.api("/jobs/"+new)["job"]["cycle_id"])
+
+    def test_snapshot_sequence_wins_after_worker_clock_resync(self):
+        self.select()
+        self.start()
+        a, b = self.worker("alice"), self.worker("bob")
+        self.snapshot(a, "20.00")
+        self.snapshot(b, "100.00")
+        # The same device re-anchors its clock to a heartbeat between sessions.
+        # Both observations are fresh. Its sequence, unlike its clock, never rolls back.
+        for seq, millis, amount in ((2, 450, "19.00"), (3, 100, "18.00")):
+            a.client.post("/quota-snapshots", dict(subject="alice", pool_id="mock",
+                period_id=self.state()["period_id"], status="OK", sequence=seq,
+                remaining_usd=amount, observed_at=iso(self.now + timedelta(milliseconds=millis))))
+        for group in ("cycle", "week", "month"):
+            r = self.app.request("GET", "/reports", session=self.session, query={"group":group})[1]["reports"][0]
+            self.assertEqual(r["remaining_usd"], "118.00")
+        another = self.worker("alice")
+        self.snapshot(another, "20.00")
+        self.assertEqual(self.state()["reports"][0]["remaining_usd"], "118.00")
+
     def test_unsafe_candidate_cannot_reach_gitlab(self):
         w = self.worker()
         self.select(scenario="unsafe")

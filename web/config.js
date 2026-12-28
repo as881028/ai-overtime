@@ -100,7 +100,7 @@ function editSettings(s) {
   const near = number(s.near_usd, 1, 500);
   const model = select({"mock-fast": "mock-fast", "mock-deep": "mock-deep"}, s.model);
   const version = input(s.worker_version || "", {placeholder: "不指定", maxlength: 32});
-  view.body.append(note("儲存後新排程與新工作使用更新設定。已啟動的工作不會延長原本的授權。"),
+  view.body.append(note("儲存後新排程與新工作使用更新設定。更改開始時間會取消不再適用的預約，請重新預約。已啟動的工作不會延長原本的授權。"),
     enabled, box("form-grid",
       field("每週執行日", day), field("開始時間", start), field("時區（IANA）", zone),
       field("工作時段（小時）", duration), field("重置前緩衝（分鐘）", buffer),
