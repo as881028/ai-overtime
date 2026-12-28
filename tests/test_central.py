@@ -1742,6 +1742,58 @@ class CentralTests(unittest.TestCase):
             prune(Service(tx, self.now + timedelta(days=181), self.app.lab))
             self.assertIsNone(tx["snapshots"].get(reply["snapshot_id"]))
 
+    def test_overlapping_participants_hide_adjacent_totals_even_on_cycle_filter(self):
+        self.select()
+        self.select("reports")
+        self.start()
+        self.snapshot(self.worker("charlie"), "37.85")
+        self.now += timedelta(seconds=61)
+        self.app.tick()
+        self.snapshot(self.worker("alice"), "80.00")
+        self.snapshot(self.worker("bob"), "20.00")
+        self.assertEqual(len(self.state()["reports"]), 2)
+        self.assertEqual(len(self.state()["workers"]), 3)
+        for advance in (0, 20, 3600, 3 * 86400):
+            self.now += timedelta(seconds=advance)
+            self.app.tick()
+            self.sign_in()
+            for group in ("cycle", "week", "month"):
+                rows = self.app.request("GET", "/reports", session=self.session, query={"group":group})[1]["reports"]
+                self.assertEqual(len(rows), 2 if group == "cycle" else 1)
+                for report in rows:
+                    for field in ("starting_usd", "remaining_usd", "spent_usd", "usage_percent", "last_balance_at"):
+                        self.assertIsNone(report[field], (group, field))
+            self.assertIsNone(self.state()["remaining_usd"])
+
+    def test_dashboard_subset_cannot_reveal_difference_from_three_account_report(self):
+        self.select()
+        self.start()
+        self.snapshot(self.worker("charlie"), "37.85")
+        self.now += timedelta(seconds=30)
+        self.snapshot(self.worker("alice"), "80.00")
+        self.snapshot(self.worker("bob"), "20.00")
+        self.assertEqual(self.state()["remaining_usd"], "137.85")
+        self.now += timedelta(seconds=46)
+        state = self.state()
+        self.assertEqual(state["reports"][0]["starting_usd"], "137.85")
+        self.assertIsNone(state["remaining_usd"])
+        self.assertEqual(sum(w["quota_valid"] for w in state["workers"]), 2)
+
+    def test_equal_groups_remain_visible_across_overlapping_runs(self):
+        self.select()
+        self.select("reports")
+        self.start()
+        self.now += timedelta(seconds=61)
+        self.app.tick()
+        self.snapshot(self.worker("alice"), "80.00")
+        self.snapshot(self.worker("bob"), "20.00")
+        self.assertEqual(self.state()["remaining_usd"], "100.00")
+        for group in ("cycle", "week", "month"):
+            rows = self.app.request("GET", "/reports", session=self.session, query={"group":group})[1]["reports"]
+            self.assertEqual(len(rows), 2 if group == "cycle" else 1)
+            for report in rows:
+                self.assertEqual((report["starting_usd"], report["remaining_usd"]), ("100.00", "100.00"))
+
     def test_unsafe_candidate_cannot_reach_gitlab(self):
         w = self.worker()
         self.select(scenario="unsafe")

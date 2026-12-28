@@ -78,7 +78,24 @@ class Views:
                                quota_valid=bool(self.current_snapshot(w)), job_id=busy.get(wid)))
         return result
 
-    def reports(self, group="cycle"):
+    def visible_cohorts(self):
+        # Resolve visibility before grouping. Within a billing period, two
+        # different totals that share participants can expose one by subtraction.
+        memberships = defaultdict(set)
+        cohorts = set()
+        for cycle in self.db["cycles"].values():
+            period = cycle["period_id"]
+            subjects = frozenset(cycle["balances"])
+            if len(subjects) > 1:
+                cohorts.add((period, subjects))
+            for subject in subjects:
+                memberships[period, subject].add(subjects)
+        return {(period, subjects) for period, subjects in cohorts
+                if all(len(memberships[period, subject]) == 1 for subject in subjects)}
+
+    def reports(self, group="cycle", *, visible_cohorts=None):
+        if visible_cohorts is None:
+            visible_cohorts = self.visible_cohorts()
         groups = defaultdict(list)
         zone = ZoneInfo(self.settings["timezone"])
         for cycle in self.db["cycles"].values():
@@ -107,8 +124,9 @@ class Views:
             participating = [c for c in cycles if c["balances"] or c.get("participants_started")
                              or c["cycle_id"] in charged]
             visible = (details and bool(balances)
-                       and all(len(c["balances"]) > 1 for c in participating)
-                       and len({tuple(sorted(c["balances"])) for c in participating}) == 1)
+                       and all((c["period_id"], frozenset(c["balances"])) in visible_cohorts
+                               for c in participating)
+                       and len({frozenset(c["balances"]) for c in participating}) == 1)
             # Never infer the last reading by subtracting platform spending.
             unreadable = {s for c in cycles for s in c.get("unreadable", {})}
             latest = {}
@@ -182,7 +200,9 @@ class Views:
         ops += [dict(id=c["call_id"], state=c["state"], action="CALL", job_id=c["job_id"],
                      created_at=c["created_at"]) for c in self.db["calls"].values()
                 if c["state"] in UNRESOLVED]
-        reports = self.reports()
+        visible_cohorts = self.visible_cohorts()
+        reports = self.reports(visible_cohorts=visible_cohorts)
+        show_current = (self.period, frozenset(recent)) in visible_cohorts
         generated = {row["cycle_id"]: row["generated_at"] for row in self.db["weekly"].values()}
         weekly = [dict(omit(report, "starting_usd", "spent_usd", "usage_percent", "remaining_usd", "last_balance_at"),
                        generated_at=generated[report["cycle_id"]])
@@ -209,4 +229,4 @@ class Views:
                 for m in self.db["mrs"].values()],
             ready_count=sum(w["state"] == "ready" for w in workers),
             active_count=len(self.active_jobs()), mr_count=len(self.db["mrs"].values()),
-            remaining_usd=usd(amount(recent.values())) if len(recent)>1 else None)
+            remaining_usd=usd(amount(recent.values())) if show_current else None)
