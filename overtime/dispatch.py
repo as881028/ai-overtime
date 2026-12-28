@@ -47,7 +47,7 @@ class Dispatch:
         if not w["idle"] or not w["ready"] or stop:
             w["snapshot_id"] = None
             if active and (not w["idle"] or reason not in ("PREPARING", "RUNNING", "READY") or stop):
-                self.release(active, "工作機停止")
+                self.interrupted(active, self.db["attempts"][active["attempt_id"]], reason)
         prepare = not stop and bool(w["idle"] and self.eligible_jobs(w))
         return 200, dict(worker_id=w["worker_id"], server_time=self.ts, prepare=prepare,
                          stop=stop, reason=reason, period_id=self.period, near_usd=self.settings["near_usd"],
@@ -67,7 +67,7 @@ class Dispatch:
             w["pause_id"] = uid("pause")
             for j in self.active_jobs():
                 if j["worker_id"] == w["worker_id"]:
-                    self.release(j, "工作機已停止")
+                    self.interrupted(j, self.db["attempts"][j["attempt_id"]], action)
         w.update(ready=False, snapshot_id=None, control_version=w["control_version"] + 1)
         self.event(w["worker_id"] + " · " + action)
         return 200, dict(stop_id=w["pause_id"], control_version=w["control_version"])
@@ -337,6 +337,10 @@ class Dispatch:
                 call.update(receipt_ref=receipt, amount_usd=usd(cost))
                 j = self.db["jobs"][call["job_id"]]
                 j["amount_usd"] = usd(Decimal(j["amount_usd"]) + cost)
+                # The release may have preceded the ledger receipt. Unknown
+                # calls hold the repo lock, so the phase cannot have advanced.
+                if a.get("interrupted") and j["state"] not in FINAL:
+                    self.count_retry(j, a, delayed=True)
                 key = call["repo_id"] + "/" + j["model"] + "/" + a["phase"]
                 stats = self.db["estimates"].get(key, {"sum": "0", "n": 0})
                 self.db["estimates"][key] = dict(sum=usd(Decimal(stats["sum"])+cost), n=stats["n"]+1)
@@ -383,15 +387,21 @@ class Dispatch:
             else:
                 self.accept_result(j, a, result)
                 return
-        # Limit charged retries even for errors newly introduced by a Worker.
+        a["interrupted"] = True
+        self.release(j, "租約到期" if code == "EXPIRED" else "等待安全交接")
         if (call and call["state"] == "ended") or code in (
                 "RUNNER_ERROR", "RUNNER_TIMEOUT", "INVALID_RESPONSE", "CHECKPOINT_CORRUPT", "ERROR"):
-            j["retries"] += 1
-            if j["retries"] > 2:
-                self.release(j, "執行環境連續失敗，請檢查後人工重跑", "FAILED")
-                return
+            self.count_retry(j, a)
+
+    def count_retry(self, j, a, delayed=False):
+        if a.get("retry_counted"):
+            return
+        a["retry_counted"] = True
+        j["retries"] += 1
+        if j["retries"] > 2:
+            self.release(j, "執行環境連續失敗，請檢查後人工重跑", "FAILED")
+        elif not delayed:
             j["retry_after"] = iso(self.now + timedelta(seconds=2**j["retries"]))
-        self.release(j, "租約到期" if code == "EXPIRED" else "等待安全交接")
 
     def finish(self, j, a, data):
         cp = must(self.db["checkpoints"], data["checkpoint_id"])

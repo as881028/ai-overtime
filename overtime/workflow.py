@@ -394,7 +394,7 @@ class Workflow:
             a = self.db["attempts"].get(j.get("attempt_id"))
             if a and (a["lease_until"] <= self.ts or a["deadline"] <= self.ts):
                 self.interrupted(j, a, "EXPIRED")
-            if j.get("operation_id") or self.ts < j["deadline"] or self.locked(j):
+            if j["state"] in FINAL or j.get("operation_id") or self.ts < j["deadline"] or self.locked(j):
                 continue
             if j["kind"] != "scan":
                 self.set_phase(j, j["phase"], "CANCELLED", "已過人工授權期限")

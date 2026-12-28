@@ -155,18 +155,24 @@ class Management:
                         affected=[])
             self.db["stops"][sid] = stop
             if action == "stop":
+                for w in self.db["workers"].values():
+                    if scope == "global" or (scope == "worker" and w["worker_id"] == target):
+                        w.update(ready=False, snapshot_id=None)
                 for j in self.active_jobs():
                     if scope != "global" and j.get(scope+"_id") != target:
                         continue
                     if j.get("worker_id"):
                         stop["affected"].append(j["worker_id"])
+                        self.db["workers"][j["worker_id"]].update(ready=False, snapshot_id=None)
                     if j.get("attempt_id"):
-                        self.release(j, "管理員停止，須重新領工")
+                        self.interrupted(j, self.db["attempts"][j["attempt_id"]], "STOPPED")
                     op = self.db["operations"].get(j.get("operation_id"))
                     if op and op["state"] == "pending" and op["action"] != "FREEZE":
                         op["state"] = "invalidated"
-                        j.update(operation_id=None, checkpoint_id=None)
-                        self.set_phase(j, "VERIFY", reason="停止後需重新驗證")
+                        # Retain the completed, paid VERIFY. Invalidate the old
+                        # operation and require a new CI batch before publication.
+                        self.current_change(j)["validation_id"] = uid("ci")
+                        self.operation(j, "CI")
         self.meta["control_version"] += 1
         self.event(f"{scope} {target} · {action}", actor=actor)
         return 200, dict(control_version=self.meta["control_version"],

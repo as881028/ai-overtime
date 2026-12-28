@@ -541,6 +541,84 @@ class CentralTests(unittest.TestCase):
         remote = self.app.lab.list_mrs("search-api")
         self.assertCountEqual([m["module"] for m in remote], ["sort", "report"])
 
+    def test_reconnect_before_expiry_keeps_completed_upload_during_stop(self):
+        for event in ("active", "pause", "stop", "revoke"):
+            with self.subTest(event=event):
+                self.select()
+                w = self.worker(event)
+                jid = self.start()
+                w.step()
+                self.lose_checkpoint(w, disconnected=True)
+                w.mocks.update(network=True, idle=False)
+                if event == "stop":
+                    stop = self.api("/controls", dict(scope="global", target_id="*", action="stop"))
+                    self.assertFalse(self.app.tick())
+                    self.api("/controls", dict(scope="global", target_id="*", action="resume",
+                             generation=self.state()["generation"], expected_stop_id=stop["stop_id"],
+                             expected_control_version=stop["control_version"]))
+                elif event == "active":
+                    self.assertEqual(w.step(), "ACTIVE")
+                else:
+                    getattr(w, event)()
+                self.app.tick()
+                other = self.worker("second-"+event)
+                details = self.drain(other, jid)
+                self.assertEqual(details["job"]["amount_usd"], "3.00")
+                mr = next(m for m in self.state()["mrs"] if m["job_id"] == jid)
+                self.api("/mock-gitlab/"+mr["id"]+"/state", dict(state="closed", head_sha=mr["head_sha"]))
+                other.pause()
+
+    def test_late_charged_receipts_apply_retry_limit_once(self):
+        self.select()
+        jid = self.start()
+        w = self.worker(gateway="timeout")
+        for i in range(3):
+            self.assertEqual(w.step(), "OUTCOME_UNKNOWN")
+            self.assertEqual(w.reconcile(), "RECONCILED")
+            self.assertEqual(w.reconcile(), "NO_PENDING_CALL")
+            self.now += timedelta(seconds=30)
+            self.app.tick()
+        self.assertEqual(w.step(), "IDLE")
+        job = self.api("/jobs/"+jid)["job"]
+        self.assertEqual((job["state"], job["amount_usd"]), ("FAILED", "3.00"))
+
+    def test_terminal_checkpoint_does_not_revive_at_week_boundary(self):
+        self.select(scenario="no_gain")
+        jid = self.start()
+        w = self.worker()
+        w.step()
+        self.lose_checkpoint(w, disconnected=True)
+        self.now += timedelta(days=3)
+        self.app.tick()
+        self.now += timedelta(days=4, minutes=2)
+        self.sign_in()
+        self.app.tick()
+        self.assertEqual(self.api("/jobs/"+jid)["job"]["state"], "COMPLETED")
+        self.assertEqual(self.worker("bob").step(), "QUEUED")
+        self.assertEqual(self.api("/jobs/"+jid)["job"]["amount_usd"], "2.00")
+
+    def test_automatic_receipt_replay_does_not_fund_unlimited_retries(self):
+        from overtime.client import RequestError
+        self.select()
+        jid = self.start()
+        w = self.worker()
+        post, failed = w.client.post, set()
+        def drop_first_outcome(path, body, **kwargs):
+            if path.endswith("/outcome") and path not in failed:
+                failed.add(path)
+                raise RequestError("OFFLINE")
+            return post(path, body, **kwargs)
+        w.client.post = drop_first_outcome
+        for _ in range(6):
+            w.step()
+            self.now += timedelta(seconds=30)
+            self.app.tick()
+        result = self.api("/jobs/"+jid)
+        self.assertEqual(len(failed), 3)
+        self.assertEqual(result["job"]["state"], "FAILED")
+        self.assertEqual(result["job"]["amount_usd"], "3.00")
+        self.assertEqual(self.state()["operations"], [])
+
     def test_unsafe_candidate_cannot_reach_gitlab(self):
         w = self.worker()
         self.select(scenario="unsafe")
