@@ -76,6 +76,9 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(self.state()["jobs"][0]["phase"], "VERIFY")
 
     def publish(self):
+        self.assertEqual(self.bob.step(), "QUEUED")
+        self.assertEqual(self.state()["jobs"][0]["phase"], "REVIEW")
+        self.assertFalse(self.state()["mrs"])
         self.assertEqual(self.bob.step(), "WAITING")
         self.app.tick()  # independent CI
         pending = self.state()["jobs"][0]
@@ -85,7 +88,89 @@ class HandoffTests(unittest.TestCase):
         state = self.state()
         self.assertEqual(len(state["mrs"]), 1)
         self.assertEqual(state["jobs"][0]["state"], "COMPLETED")
-        return state["mrs"][0]
+        mr = state["mrs"][0]
+        self.assertTrue(mr["ready_for_final"])
+        self.assertEqual(mr["auto_review"]["candidate_sha"], mr["head_sha"])
+        self.assertEqual(mr["auto_review"]["findings"], [])
+        return mr
+
+    def disconnect_before_upload(self):
+        self.assertEqual(self.alice.step(), "QUEUED")
+        run = self.alice.runner
+        def disconnect(*args):
+            result = run(*args)
+            self.alice.mocks["network"] = False
+            return result
+        self.alice.runner = disconnect
+        self.assertEqual(self.alice.step(), "OFFLINE")
+        self.assertTrue(self.alice.status()["checkpoint_pending"])
+        self.assertEqual(self.bob.step(), "IDLE")
+        return Worker(self.root/"alice", client=InProcess(self.app))
+
+    def test_restart_delivers_unsent_checkpoint_even_after_last_dollar(self):
+        restarted = self.disconnect_before_upload()
+        self.assertEqual(restarted.step(), "WAITING")
+        self.assertFalse(restarted.status().get("checkpoint_pending"))
+        self.assertFalse(restarted.client.claims)
+        self.app.tick()
+        self.assertEqual(self.state()["jobs"][0]["phase"], "VERIFY")
+        self.publish()
+        job = self.admin("/jobs/" + self.job_id, method="GET")
+        self.assertEqual(job["job"]["amount_usd"], "4.00")
+        self.assertEqual(sum(a["phase"] == "OPTIMIZE" for a in job["attempts"]), 1)
+        self.assertTrue(any("斷點" in e["message"] for e in job["events"]))
+
+    def test_review_resumes_on_new_worker_after_central_restart(self):
+        self.prepare_candidate()
+        self.bob.mocks["remaining_usd"] = "1.00"
+        self.assertEqual(self.bob.step(), "QUEUED")
+        self.assertEqual(self.bob.step(), "NO_BALANCE")
+        self.assertFalse(self.state()["mrs"])
+        self.app = App(self.root / "central", uuid.uuid4().hex, clock=lambda: self.now)
+        job = self.state()["jobs"][0]
+        self.assertEqual(job["last_checkpoint"]["phase"], "VERIFY")
+        self.assertEqual(job["phase"], "REVIEW")
+        third = self.register("charlie", "1.00")
+        self.assertEqual(third.step(), "WAITING")
+        self.assertEqual([t["phase"] for t in third.client.claims], ["REVIEW"])
+        self.assertEqual(set(third.client.claims[0]["checkpoint"]), {"patch"})
+        while self.app.tick():
+            pass
+        state = self.state()
+        self.assertEqual(state["jobs"][0]["amount_usd"], "4.00")
+        self.assertTrue(state["mrs"][0]["ready_for_final"])
+        self.assertEqual(state["mrs"][0]["head_sha"], self.bob.client.claims[0]["candidate_sha"])
+
+    def test_stop_invalidates_offline_result_before_delivery(self):
+        restarted = self.disconnect_before_upload()
+        self.admin("/controls", dict(scope="global", target_id="*", action="stop"))
+        self.assertEqual(restarted.step(), "STOPPED")
+        self.assertFalse(restarted.status().get("checkpoint_pending"))
+        self.assertFalse(self.app.tick())
+        self.assertEqual(self.state()["jobs"][0]["phase"], "OPTIMIZE")
+        self.assertFalse(self.state()["mrs"])
+
+    def test_corrupt_local_checkpoint_is_never_uploaded_or_replayed(self):
+        restarted = self.disconnect_before_upload()
+        restarted.pending_checkpoint.write_text('{"result":{}}')
+        self.assertEqual(restarted.step(), "CHECKPOINT_CORRUPT")
+        self.assertFalse(restarted.status().get("checkpoint_pending"))
+        self.assertEqual(self.state()["jobs"][0]["phase"], "OPTIMIZE")
+        self.assertEqual(self.state()["jobs"][0]["amount_usd"], "2.00")
+        self.assertEqual(restarted.step(), "IDLE")
+
+    def test_expired_local_checkpoint_cannot_replace_new_lease(self):
+        restarted = self.disconnect_before_upload()
+        self.now += timedelta(seconds=130)
+        self.app.tick()
+        self.now += timedelta(seconds=3)
+        self.assertEqual(self.bob.step(), "WAITING")
+        self.assertEqual(restarted.step(), "IDLE")
+        self.assertFalse(restarted.status().get("checkpoint_pending"))
+        self.assertEqual(self.state()["jobs"][0]["phase"], "FREEZE")
+        self.app.tick()
+        self.publish()
+        self.assertEqual(self.state()["jobs"][0]["amount_usd"], "5.00")
 
     def test_paid_last_step_survives_zero_balance_poll_and_renewal(self):
         self.alice.clock = lambda: self.now.timestamp()
@@ -103,8 +188,8 @@ class HandoffTests(unittest.TestCase):
         self.app.tick()
         self.assertEqual(self.alice.step(), "NO_BALANCE")
         self.publish()
-        self.assertEqual(self.state()["jobs"][0]["amount_usd"], "3.00")
-        self.assertEqual([a["phase"] for a in self.bob.client.claims], ["VERIFY"])
+        self.assertEqual(self.state()["jobs"][0]["amount_usd"], "4.00")
+        self.assertEqual([a["phase"] for a in self.bob.client.claims], ["VERIFY", "REVIEW"])
 
     def test_funding_for_next_request_is_independent_of_result_delivery(self):
         self.alice.clock = lambda: self.now.timestamp()
@@ -121,7 +206,7 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(self.bob.step(), "WAITING")
         self.app.tick()
         self.publish()
-        self.assertEqual(self.state()["jobs"][0]["amount_usd"], "3.00")
+        self.assertEqual(self.state()["jobs"][0]["amount_usd"], "4.00")
 
     def test_spent_worker_hands_off_to_verification_without_repeating_optimization(self):
         self.prepare_candidate()
@@ -129,14 +214,14 @@ class HandoffTests(unittest.TestCase):
         mr = self.publish()
         claims = self.alice.client.claims + self.bob.client.claims
         self.assertEqual([(c["subject"], c["phase"]) for c in claims],
-                         [("alice", "ANALYZE"), ("alice", "OPTIMIZE"), ("bob", "VERIFY")])
+                         [("alice", "ANALYZE"), ("alice", "OPTIMIZE"), ("bob", "VERIFY"), ("bob", "REVIEW")])
         self.assertEqual({c["job_id"] for c in claims}, {self.job_id})
         self.assertEqual(len({c["base_sha"] for c in claims}), 1)
-        self.assertEqual(len({c["session_id"] for c in claims}), 3)
+        self.assertEqual(len({c["session_id"] for c in claims}), 4)
         self.assertEqual({c["repair_count"] for c in claims}, {0})
         self.assertEqual(set(claims[-1]["checkpoint"]), {"patch"})
         self.assertEqual(claims[-1]["candidate_sha"], mr["head_sha"])
-        self.assertEqual(self.state()["jobs"][0]["amount_usd"], "3.00")
+        self.assertEqual(self.state()["jobs"][0]["amount_usd"], "4.00")
         old = claims[1]
         with self.assertRaisesRegex(RequestError, "STALE_LEASE"):
             self.alice.client.post("/attempts/" + old["attempt_id"] + "/result",
@@ -172,7 +257,7 @@ class HandoffTests(unittest.TestCase):
             self.assertEqual(verify[field], resumed[field])
         self.assertNotEqual(verify["session_id"], resumed["session_id"])
         self.assertEqual(mr["head_sha"], verify["candidate_sha"])
-        self.assertEqual(self.state()["jobs"][0]["amount_usd"], "4.00")
+        self.assertEqual(self.state()["jobs"][0]["amount_usd"], "5.00")
 
     def test_review_is_read_only_and_charged_only_to_requesting_admin(self):
         self.prepare_candidate()

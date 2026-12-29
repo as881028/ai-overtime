@@ -38,8 +38,13 @@ class OfflineRecovery(unittest.TestCase):
         lab = self.app.lab
         task = dict(phase="OPTIMIZE", module="sort", kind="bug", repo_id="search-api",
                     base_sha=lab.base("search-api"), change_id="test-change", job_id="test-job",
-                    revision_id="first", validation_id="ci1")
-        task["candidate_sha"] = lab.freeze(task, runner.run(task, self.root))
+                    revision_id="first", validation_id="ci1", profile_digest="mock-profile")
+        proposal = runner.run(task, self.root)
+        task["candidate_digest"] = digest(proposal["patch"])
+        task["candidate_sha"] = lab.freeze(task, proposal)
+        review = runner.run(dict(task, phase="REVIEW", session_id=uid("session"), automatic=True,
+                                 checkpoint={"patch": proposal["patch"]}), self.root)
+        task["auto_review"] = runner.review_record(review)
         return lab.publish(task, lab.ci(task))
 
     def test_cli_restores_git_and_quarantines_all_previous_authority(self):

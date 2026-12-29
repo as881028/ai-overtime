@@ -4,7 +4,8 @@ from datetime import timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 
-from .core import FINAL, STEPS, UNRESOLVED, iso, time_of, usd
+from . import runner
+from .core import FINAL, STEPS, UNRESOLVED, digest, iso, time_of, usd
 
 
 def omit(row, *keys):
@@ -33,6 +34,34 @@ class Views:
             result["amount_usd"] = None
         return result
 
+    def final_check(self, mr):
+        if mr["state"] != "opened":
+            return "來源待核對" if mr["state"] == "stale" else "已結案"
+        repo = self.db["repos"].get(mr["repo_id"])
+        if not repo or not all(repo.get(k) for k in ("available", "isolated", "exclusive_source")):
+            return "專案權限或隔離條件待核對"
+        if any(j["mr_id"] == mr["id"] for j in self.active_jobs()):
+            return "尚有修改或複審工作"
+        if any(r["head_sha"] == mr["head_sha"] and r["verdict"] != "pass" for r in mr.get("reviews", [])):
+            return "本版另有未通過的複審"
+        if not all(mr.get(k) for k in ("auto_review", "patch", "ci", "validation", "validation_id",
+                                       "head_sha", "base_sha", "revision_id", "enabled_steps")):
+            return "缺少本版審查或測試證據"
+        task = dict(mr, candidate_sha=mr["head_sha"], candidate_digest=digest(mr["patch"]),
+                    profile_digest=digest([mr.get("config_version"), mr["enabled_steps"], runner.PROFILE]))
+        if not self.review_ok(task, mr) or not self.ci_ok(mr, task, dict(verdict="pass", validation=mr["ci"])):
+            return "審查、驗證與 CI 證據不符"
+        try:
+            if not self.lab.current(mr):
+                return "來源、基準或 CI 批次已變更"
+        except (OSError, ValueError):
+            return "無法確認 GitLab 目前版本"
+        return ""
+
+    def mr_view(self, mr):
+        reason = self.final_check(mr)
+        return dict(omit(mr, "patch", "history"), ready_for_final=not reason, final_blocker=reason)
+
     def mr_detail(self, mr):
         # Keep one copy of each revision's evidence on the original job. An
         # expired or unmatched revision never inherits the latest MR result.
@@ -48,8 +77,10 @@ class Views:
                 ci = c.get("ci", {}).get("validation", {})
                 if key == (ci.get("candidate_sha"), ci.get("revision_id"), ci.get("validation_id")):
                     evidence[key] = dict(job_id=j["job_id"], ci=ci, validation=c["validation"],
+                                         auto_review=c.get("auto_review"),
+                                         rejected_reviews=c.get("rejected_reviews", []),
                                          benchmark=c["benchmark"])
-        return dict(mr, history=[dict(h, **evidence.get(
+        return dict(self.mr_view(mr), patch=mr["patch"], history=[dict(h, **evidence.get(
             (h["head_sha"], h["revision_id"], h["validation_id"]), {})) for h in mr.get("history", [])])
 
     def workers(self):
@@ -224,7 +255,7 @@ class Views:
             prompts=self.db["prompts"].values(), reports=reports, weekly=weekly, events=self.events(),
             jobs=sorted([self.job_view(j) for j in self.db["jobs"].values()],
                         key=lambda x:x["created_at"], reverse=True),
-            mrs=[dict(omit(m, "patch", "history"), cycle_ids=sorted(
+            mrs=[dict(self.mr_view(m), cycle_ids=sorted(
                 {v["cycle_id"] for v in [m] + m.get("history", []) if v.get("cycle_id")}))
                 for m in self.db["mrs"].values()],
             ready_count=sum(w["state"] == "ready" for w in workers),

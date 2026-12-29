@@ -98,6 +98,7 @@ export async function preview(payload) {
       ])),
       ...(onlyExisting ? [] : [facts([
         ["操作對象", item], ["新增派工範圍", scope],
+        ["審查方式", action === "review" ? "額外唯讀複審，使用本人額度" : "每版驗證通過後自動另開唯讀審查，依同一派工規則計費"],
         ["扣款對象／規則", p.payer], ["執行方式", request.mode === "scheduled" ? "下次排程" : "立即執行"],
         ["輪次", mono(p.cycle_id)], ["計費週期", p.period_id], ["截止時間", date(p.deadline, "full")],
         ["預覽有效至", date(p.expires_at, "full")],

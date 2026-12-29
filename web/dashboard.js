@@ -139,7 +139,8 @@ export function dashboard() {
   const ready = d.ready_count ?? d.workers.filter(w => w.state === "ready").length;
   const active = d.jobs.filter(j => j.state === "RUNNING");
   const waiting = d.jobs.filter(j => ["WAITING", "QUEUED"].includes(j.state));
-  const pending = d.mrs.filter(m => m.state === "opened");
+  const pending = d.mrs.filter(m => m.ready_for_final);
+  const blockedMRs = d.mrs.filter(m => ["opened", "stale"].includes(m.state) && !m.ready_for_final);
   const selected = d.repos.filter(r => r.selected);
   const latest = d.reports[0];
   const recent = d.reports.find(r => r.cycle_id === d.last_scheduled_cycle_id);
@@ -155,7 +156,7 @@ export function dashboard() {
       metric("就緒工作機", [ready, span("denom", " / " + d.workers.length)], "已註冊 " + d.workers.length + " 台", "monitor", "ok", "#workers"),
       metric("可用餘額", d.remaining_usd == null ? span("hidden-total", "已隱藏") : money(d.remaining_usd), d.remaining_usd == null ? "明細不足或群組受保護" : "同帳號多機只計算一次", "wallet", "blue", "#workers"),
       metric("執行中工作", active.length, `${waiting.length} 筆等待中 · ${selected.length} 個已選專案`, "pulse", "purple", "#jobs"),
-      metric("待審 MR", pending.length, `${d.mrs.filter(m => m.state === "merged").length} 筆已合併`, "mr", "warn", "#mrs")),
+      metric("待人工把關", pending.length, `${blockedMRs.length} 筆需核對 · ${d.mrs.filter(m => m.state === "merged").length} 筆已合併`, "mr", "warn", "#mrs")),
     box("dash-grid",
       card(cardTop("工作趨勢", mute(latest ? "最近 " + Math.min(d.reports.length, 8) + " 輪" : "")), trend(d.reports)),
       card(cardTop("工作分布", link("全部工作 →", "#jobs")), distribution(d.jobs))),

@@ -32,7 +32,7 @@ RUNNER_INPUT = (
     "job_id", "repo_id", "attempt_id", "epoch", "run_id", "phase", "session_id",
     "base_sha", "change_id", "module", "kind", "repair_count", "scenario",
     "enabled_steps", "profile_digest", "prompt", "revision_id", "candidate_sha", "previous_sha",
-    "previous_digest", "reason",
+    "previous_digest", "reason", "automatic",
 )
 
 
@@ -201,6 +201,7 @@ class Worker:
         if self.root.is_symlink() or meta.st_uid != os.getuid() or meta.st_mode & 0o077:
             raise RequestError("PRIVATE_DIRECTORY_REQUIRED")
         self.state_file = self.root / "device.json"
+        self.pending_checkpoint = self.root / "pending-checkpoint.json"
         self.state = read_json(self.state_file)
         self.server = server or self.state.get("server", DEFAULT_SERVER)
         self.client = client or Client(self.server)
@@ -256,6 +257,8 @@ class Worker:
         public.setdefault("status", "UNREGISTERED")
         if state.get("unknown") or state.get("outcome") or any(self.root.glob("settle-*.json")):
             public["reconciliation_pending"] = True
+        if self.pending_checkpoint.exists():
+            public["checkpoint_pending"] = True
         if (self.root / "revoke").exists():
             public["status"] = "REVOKE_PENDING"
         elif (self.root / "pause").exists():
@@ -302,6 +305,8 @@ class Worker:
 
     def _apply_intent(self):
         revoke, pause = self.root / "revoke", self.root / "pause"
+        if revoke.exists() or pause.exists():
+            self.pending_checkpoint.unlink(missing_ok=True)
         if revoke.exists():
             self.auth.clear()
             try:
@@ -638,6 +643,63 @@ class Worker:
         if outcome["state"] != "ended":
             raise RequestError("OUTCOME_UNKNOWN")
 
+    def _save_checkpoint(self, result):
+        # A delivery record contains no permit, device credential, prompt or prior dialogue.
+        fields = ("worker_id", "generation", "epoch", "run_id", "attempt_id", "session_id",
+                  "period_id", "revision_id", "deadline")
+        record = {key: self.task.get(key) for key in fields}
+        record.update(lease_until=iso(self.lease_until), result=result, digest=digest(result),
+                      upload_key=uuid.uuid4().hex, finish_key=uuid.uuid4().hex)
+        write_json(self.pending_checkpoint, dict(record=record, checksum=digest(record)))
+        return record
+
+    def _deliver_checkpoint(self, record, *, poll=None, reason=None):
+        binding = {k: record[k] for k in ("generation", "epoch", "run_id")}
+        path = "/attempts/" + record["attempt_id"]
+        _, receipt = self.client.post(path + "/checkpoints", dict(
+            binding, sequence=1, result=record["result"], digest=record["digest"]),
+            key=record["upload_key"])
+        if receipt.get("digest") != record["digest"]:
+            raise RequestError("CHECKPOINT_CORRUPT")
+        self.checkpoint = receipt["checkpoint_id"]
+        if reason:
+            raise RequestError(reason)
+        if poll:
+            poll()
+        _, response = self.client.post(path + "/result", dict(
+            binding, checkpoint_id=self.checkpoint, session_id=record["session_id"],
+            revision_id=record["revision_id"]), key=record["finish_key"])
+        self.completed = True
+        self.pending_checkpoint.unlink(missing_ok=True)
+        return response["state"]
+
+    def _resume_checkpoint(self, hb):
+        if not self.pending_checkpoint.exists():
+            return
+        try:
+            saved = read_json(self.pending_checkpoint)
+            record = saved["record"]
+            if digest(record) != saved["checksum"] or digest(record["result"]) != record["digest"]:
+                raise ValueError("Invalid delivery record")
+            expires = min(timestamp(record["lease_until"]), timestamp(record["deadline"]))
+        except (KeyError, TypeError, ValueError, RequestError):
+            self.pending_checkpoint.unlink(missing_ok=True)
+            raise RequestError("CHECKPOINT_CORRUPT") from None
+        # The heartbeat identifies the outstanding attempt. Never request a
+        # new permit or revive a stopped, superseded or expired lease.
+        if (hb["stop"] or record["worker_id"] != self.state["worker_id"]
+                or record["attempt_id"] != hb.get("active_attempt_id")
+                or record["period_id"] != hb["period_id"] or record["generation"] != hb["generation"]
+                or self.now() >= expires):
+            self.pending_checkpoint.unlink(missing_ok=True)
+            return
+        try:
+            return self._deliver_checkpoint(record)
+        except RequestError as exc:
+            if exc.code != "OFFLINE":
+                self.pending_checkpoint.unlink(missing_ok=True)
+            raise
+
     def _execute(self):
         self.lease_until = timestamp(self.task["lease_until"])
         self.deadline = timestamp(self.task["deadline"])
@@ -655,27 +717,15 @@ class Worker:
         # A completed stage can still be checkpointed on activity or pause.
         # Revocation and emergency stop must not be delayed for a handoff.
         reason = self._unavailable(self._options())
+        self._check_lease()
+        if reason == "STOPPED":
+            raise RequestError(reason)
+        record = self._save_checkpoint(result)
         if reason in ("ACTIVE", "PAUSED"):
-            self._check_lease()
             self.auth.clear()
         else:
             poll()
-        expected = digest(result)
-        _, checkpoint = self._bound("/attempts/{id}/checkpoints", {
-            "sequence": 1, "result": result, "digest": expected,
-        })
-        if checkpoint.get("digest") != expected:
-            raise RequestError("CHECKPOINT_CORRUPT")
-        self.checkpoint = checkpoint["checkpoint_id"]
-        if reason:
-            raise RequestError(reason)
-        poll()
-        _, response = self._bound("/attempts/{id}/result", {
-            "checkpoint_id": self.checkpoint,
-            "session_id": self.task["session_id"], "revision_id": self.task.get("revision_id"),
-        })
-        self.completed = True
-        return response["state"]
+        return self._deliver_checkpoint(record, poll=poll, reason=reason)
 
     def _prepare(self):
         if not self.client.token:
@@ -689,6 +739,9 @@ class Worker:
             return reason
         self._report_outcome()
         hb = self._heartbeat(reason or "PREPARING")
+        resumed = self._resume_checkpoint(hb)
+        if resumed:
+            return resumed
         if hb["stop"]:
             return "STOPPED"
         if self.state.get("unknown"):
@@ -714,6 +767,10 @@ class Worker:
 
     def _finish(self, status):
         try:
+            if status == "OFFLINE" and self.pending_checkpoint.exists():
+                return self._record(status)
+            if self.task and not self.completed:
+                self.pending_checkpoint.unlink(missing_ok=True)
             options = self._options()
             if options.get("network", True) is not True:
                 return self._record(status)
@@ -811,6 +868,10 @@ def main():
                 result = run_session(task, root, lambda: None)
                 task.update(phase="VERIFY", checkpoint=result)
                 if run_session(task, root, lambda: None)["verdict"] != "pass":
+                    raise RequestError("SELF_TEST_FAILED")
+                task.update(phase="REVIEW", automatic=True)
+                review = run_session(task, root, lambda: None)
+                if review["verdict"] != "pass" or review["validation"]["review"]["findings"]:
                     raise RequestError("SELF_TEST_FAILED")
                 print("OK")
                 return 0

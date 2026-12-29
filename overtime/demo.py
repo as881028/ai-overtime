@@ -74,8 +74,8 @@ def demo(port, data, container):
             raise RuntimeError(f"階段交接失敗 {observed}")
     drive(job,workers[1])
     current = api("state")
-    if len(current["mrs"]) != 3:
-        raise RuntimeError("期待三個獨立成果")
+    if len(current["mrs"]) != 3 or not all(m["ready_for_final"] for m in current["mrs"]):
+        raise RuntimeError("期待三個已完成自動審查的獨立成果")
     mr = next(m for m in current["mrs"] if m["module"]=="search")
     for action in ("review","revise"):
         jid = submit("merge-requests/"+mr["id"]+"/"+action, action=action, mr_id=mr["id"],
@@ -83,11 +83,13 @@ def demo(port, data, container):
         drive(jid, workers[1])
     final = api("merge-requests/"+mr["id"])
     if not (len(final["history"]) == 2 and len(final["reviews"]) == 1
+            and final["ready_for_final"] and all(h["auto_review"]["candidate_sha"] == h["head_sha"]
+                                                 for h in final["history"])
             and mr["iid"] == final["iid"] and mr["head_sha"] != final["head_sha"]
             and len(api("state")["mrs"]) == 3):
         raise RuntimeError("MR 更新不符預期")
     api("logout",{})
-    print("PASS · 兩台工作機、三份 MR、本人唯讀複審、原 IID 追加提交")
+    print("PASS · 兩台工作機、三份 MR、各版自動審查、本人唯讀複審、原 IID 追加提交")
 
 
 if __name__ == "__main__":

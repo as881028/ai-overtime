@@ -106,9 +106,16 @@ class LabTests(unittest.TestCase):
         self.assertEqual(verified["validation"]["candidate_sha"], task["candidate_sha"])
         return verified
 
-    def passed(self, task):
+    def reviewed(self, task):
         checked = self.candidate(task)
         self.assertEqual(checked["verdict"], "pass")
+        review = stage(dict(task, automatic=True), "REVIEW")
+        self.assertNotEqual(review["validation"]["session_id"], checked["validation"]["session_id"])
+        task["auto_review"] = runner.review_record(review)
+        return checked
+
+    def passed(self, task):
+        checked = self.reviewed(task)
         evidence = self.lab.ci(task)
         self.assertNotEqual(evidence["validation"]["session_id"], checked["validation"]["session_id"])
         self.assertEqual(evidence["verdict"], "pass")
@@ -173,6 +180,10 @@ class LabTests(unittest.TestCase):
     def test_ci_rejects_spliced_versions_and_older_batches(self):
         task = self.task()
         first = self.passed(task)
+        for review in (None, dict(task["auto_review"], candidate_sha="old"),
+                       dict(task["auto_review"], findings=[{"path":"search.py"}])):
+            with self.assertRaisesRegex(ValueError, "INVALID_REVIEW"):
+                self.lab.publish(dict(task, auto_review=review), first)
         self.assertEqual(self.lab.ci(task), first)
         for field in ("revision_id", "candidate_sha", "base_sha", "profile_digest", "validation_id"):
             with self.subTest(field=field), self.assertRaises(ValueError):
@@ -191,10 +202,10 @@ class LabTests(unittest.TestCase):
 
     def test_failed_required_ci_blocks_a_verified_candidate(self):
         task = self.task(scenario="ci_fail")
-        self.assertEqual(self.candidate(task)["verdict"], "pass")
+        self.reviewed(task)
         evidence = self.lab.ci(task)
         self.assertEqual(evidence["verdict"], "fail")
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "INVALID_CI_RECEIPT"):
             self.lab.publish(task, evidence)
         self.assertEqual(self.lab.list_mrs("project"), [])
 

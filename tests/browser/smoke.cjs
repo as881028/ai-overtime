@@ -190,12 +190,18 @@ async function smoke() {
     python("worker", ["--state", workspace, "run", "--interval", "0.4"]);
     console.log("PASS repeated start shows original payer, cycle and job link");
     await dialog.getByText("已完成", {exact:true}).waitFor({timeout:55000});
+    await dialog.getByText("最近斷點", {exact:true}).waitFor();
     assert.ok(await dialog.locator(".event").count() >= 2);
     await close();
     await click("立即更新");
     await nav("成果");
+    await page.locator("table").getByText("待人工把關", {exact:true}).waitFor();
     await button("詳情").first().click();
     await visible("本版實測與驗收");
+    await dialog.getByText("自動程式碼審查", {exact:true}).first().waitFor();
+    await dialog.getByText("查看審查範圍與限制", {exact:true}).first().click();
+    await dialog.getByText("既有測試未修改", {exact:true}).first().waitFor();
+    await dialog.getByText(/本版已通過自動審查/).waitFor();
     await click("AI 複審");
     await visible("扣款對象／規則");
     await click("確認AI 複審");
@@ -217,6 +223,7 @@ async function smoke() {
     await page.getByText("已完成", {exact:true}).nth(2).waitFor({timeout:55000});
     await nav("成果");
     await visible("已過期");
+    await page.locator("table").getByText("待人工把關", {exact:true}).waitFor();
     assert.equal(await button("詳情").count(), 1);
     await button("詳情").click();
     const updatedLink = await dialog.getByRole("link", {name:/前往 GitLab/}).getAttribute("href");
@@ -266,6 +273,16 @@ async function smoke() {
     await button("確認重開修復").waitFor();
     await close();
     console.log("PASS exhausted modules skip new jobs and retain explicit repair controls");
+
+    const gitlab = await context.newPage();
+    await gitlab.goto(updatedLink);
+    await gitlab.getByText(/本版已通過自動審查/).waitFor();
+    await gitlab.getByRole("heading", {name:/opened/}).waitFor();
+    gitlab.once("dialog", prompt => prompt.accept());
+    await gitlab.getByRole("button", {name:"模擬人工合併"}).click();
+    await gitlab.getByRole("heading", {name:/merged/}).waitFor();
+    await gitlab.close();
+    console.log("PASS automatic review and checks on updated MR, explicit human merge");
 
     await nav("系統總覽");
     await click("全域急停");

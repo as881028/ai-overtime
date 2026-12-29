@@ -59,7 +59,7 @@ OVERTIME_ADMIN_PASSWORD="$(sed -n 's/^OVERTIME_ADMIN_PASSWORD=//p' .env)" \
 
 ## 驗收索引
 
-下表依 [T01–T45](13-acceptance-tests.md) 指向相應的測試入口，包含部分條件與順序反例。不可將一列的測試成功視為該列所有試點條件皆已驗收。
+下表依 [T01–T47](13-acceptance-tests.md) 指向相應的測試入口，包含部分條件與順序反例。不可將一列的測試成功視為該列所有試點條件皆已驗收。
 
 | 案例 | 可重播入口 | 觀察重點 |
 |---|---|---|
@@ -67,5 +67,6 @@ OVERTIME_ADMIN_PASSWORD="$(sed -n 's/^OVERTIME_ADMIN_PASSWORD=//p' .env)" \
 | T06–T14、T28、T30–T31、T37–T38 | [Worker](../tests/test_worker.py)、[更新](../tests/test_update.py)、[交接](../tests/test_handoff.py)、[中央](../tests/test_central.py) | 模擬認證、失聯、扣款、時鐘、交接、失效執行權、更新 |
 | T16–T26、T32–T33、T36、T39–T40、T44–T45 | [Git 與 CI](../tests/test_lab.py)、[中央](../tests/test_central.py)、[順序模型](../tests/test_architecture.py) | 操作真實 Git、失敗候選、修復上限、同版證據、MR 更新與競爭 |
 | T27、T29、T34–T35、T43 | [備份](../tests/test_backup.py)、[中央](../tests/test_central.py)、[瀏覽器](../tests/browser/smoke.cjs) | 對帳、還原、撤銷、清除及彙總隱私 |
+| T46–T47 | [交接](../tests/test_handoff.py)、[中央](../tests/test_central.py)、[Git 與 CI](../tests/test_lab.py)、[瀏覽器](../tests/browser/smoke.cjs) | 重連補交、跨機接續審查、攔截無效斷言、修復後重新驗收與人工把關 |
 
 公司驗收仍須另留證據，特別是鎖屏與瀏覽器互動、真實扣款延遲、不同實體主機的隔離、受保護 GitLab 來源和部署事件。請只在核准環境記錄，勿上傳公司資料到此公開儲存庫。

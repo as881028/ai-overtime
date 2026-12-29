@@ -6,6 +6,7 @@ caller are evaluated. A verifier selects an approved implementation by comparing
 the entire base-relative diff, then runs the contracts in a fresh process.
 """
 
+import ast
 import difflib
 import hashlib
 import importlib.util
@@ -40,7 +41,7 @@ STEPS = {
     "report": ("DEDUP", "MEMORY"),
     "sort": ("BUG_FIX",),
 }
-SCENARIOS = ("normal", "repair", "broken", "no_gain", "ambiguous", "ci_fail", "unsafe")
+SCENARIOS = ("normal", "repair", "broken", "no_gain", "ambiguous", "ci_fail", "unsafe", "review_repair")
 
 
 def plan(enabled_steps):
@@ -89,6 +90,11 @@ def _files(task, variant):
         module == "search" and set(STEPS["search"][2:]).intersection(task.get("enabled_steps", []))
     ):
         files["regression_" + module + ".py"] = _script(module, getattr(variant, "regression_" + module))
+    if task.get("scenario") == "review_repair" and not task.get("repair_count"):
+        # Existing tests still pass, but the added assertion cannot catch a regression.
+        regression = "regression_" + module + ".py"
+        target = regression if regression in files else module + ".py"
+        files[target] += "\nassert True\n"
     return files
 
 
@@ -114,6 +120,64 @@ def approved(task, patch):
         if patch == diff(files):
             return files, variant
     raise ValueError("UNAPPROVED_PATCH")
+
+
+REVIEW_CHECKS = ("公開函式參數不變", "未直接呼叫 print、open、exec 或 eval", "既有測試未修改", "無常數斷言或空白測試")
+
+
+def review_record(result):
+    v = result["validation"]
+    return dict(v.get("review", {}), verdict=result["verdict"], summary=result["summary"],
+                **{k: v[k] for k in ("session_id", "candidate_sha", "base_sha", "revision_id", "profile_digest")})
+
+
+def review_evidence_ok(task, review):
+    if (not isinstance(review, dict) or review.get("verdict") != "pass" or review.get("findings") != []
+            or not review.get("session_id") or not all(
+                review.get(k) and review[k] == task.get(k)
+                for k in ("candidate_sha", "revision_id", "base_sha", "candidate_digest", "profile_digest"))):
+        return False
+    files = _files(task, FIRST)
+    base = baseline()
+    return (review.get("files") == sorted(name for name in files if files[name] != base.get(name))
+            and isinstance(review.get("checks"), dict) and set(review["checks"]) == set(REVIEW_CHECKS)
+            and all(value is True for value in review["checks"].values()))
+
+
+def review_patch(task, patch):
+    """Inspect the exact approved diff, independently of benchmark and test outcomes."""
+    files, _ = approved(task, patch)
+    base = baseline()
+    changed = sorted(name for name in files if files[name] != base.get(name))
+    findings = []
+    module = task["module"]
+    checks = dict.fromkeys(REVIEW_CHECKS, True)
+
+    def flag(name, path, line, detail):
+        checks[name] = False
+        findings.append(dict(path=path, line=line, detail=detail))
+
+    for path in changed:
+        tree = ast.parse(files[path])
+        if path == module + ".py":
+            original = ast.parse(base[path]).body[0]
+            current = tree.body[0]
+            if (not isinstance(current, ast.FunctionDef) or current.name != original.name
+                    or ast.dump(current.args) != ast.dump(original.args)):
+                flag("公開函式參數不變", path, 1, "函式名稱或參數與原版不一致")
+        elif path in base:
+            flag("既有測試未修改", path, 1, "既有測試遭改寫")
+        elif not any(isinstance(n, ast.Assert) for n in ast.walk(tree)):
+            flag("無常數斷言或空白測試", path, 1, "新增測試缺少斷言")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assert) and isinstance(node.test, ast.Constant):
+                flag("無常數斷言或空白測試", path, node.lineno, "常數斷言沒有檢查執行結果")
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in (
+                    "print", "open", "exec", "eval"):
+                flag("未直接呼叫 print、open、exec 或 eval", path, node.lineno, "發現範圍外操作 " + node.func.id)
+    return dict(files=changed, checks=checks, findings=findings,
+                candidate_digest=hashlib.sha256(patch.encode()).hexdigest(),
+                limitations="僅檢查合成專案的差異與指定規則，未審查公司業務規則或正式環境。")
 
 
 def _examples(module, extensive):
@@ -357,6 +421,14 @@ def run(task, workdir):
     restored = (task.get("checkpoint") or {}).get("patch", "")
     if phase in ("VERIFY", "CI", "REVIEW"):
         patch = restored
+        if phase == "REVIEW":
+            report = review_patch(task, patch)
+            validation["review"] = report
+            if report["findings"]:
+                first = report["findings"][0]
+                return result("fail", f'{first["path"]} 第 {first["line"]} 行 · {first["detail"]}')
+            if task.get("automatic"):
+                return result("pass", "已唯讀審查程式碼與測試差異，未發現阻擋問題")
         _, variant = approved(task, patch)
         verdict, summary, benchmark = _validate(task, variant, validation)
         if phase == "REVIEW":

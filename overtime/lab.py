@@ -128,6 +128,17 @@ class _Project:
             head = self.head("refs/heads/" + mr["branch"])
             return dict(mr, head_sha=head, external=head != mr["head_sha"])
 
+    def current(self, expected):
+        cid = expected["id"]
+        remote = self.lookup(cid)
+        receipt = self.state["validations"].get(cid, {})
+        return bool(remote and remote["state"] == "opened" and not remote["external"]
+                    and self.base == expected["base_sha"]
+                    and all(remote[k] == expected[k] for k in
+                            ("head_sha", "base_sha", "revision_id", "validation_id"))
+                    and receipt.get("passed") and receipt.get("id") == expected["validation_id"]
+                    and receipt.get("result", {}).get("validation") == expected["ci"])
+
     def check_source(self, task):
         existing = self.lookup(task["change_id"])
         if existing:
@@ -262,6 +273,7 @@ class Lab:
             return result
 
     def publish(self, task, result):
+        _require(runner.review_evidence_ok(task, task.get("auto_review")), "INVALID_REVIEW")
         with self._project(task["repo_id"]) as project:
             cid = _validate_version(project, task)
             state = project.state
@@ -287,7 +299,7 @@ class Lab:
                     f'{module}.py · {result["summary"]}。{detail}\n'
                     f'合成資料 seed=42，{result["validation"]["environment"]}。'
                     '只驗證本機範例，未連公司服務。\n'
-                    f'版本證據請在管理後台依 SHA 查看，獨立 CI {task["validation_id"]}。'
+                    f'此版已通過自動程式碼審查及獨立 CI {task["validation_id"]}。各版證據請在管理後台依 SHA 查看。'
                     '重跑 python3 -B -m unittest discover -s tests -p test_lab.py。'
                     '人工審查合併後如需撤回，請另開反向變更。')
                 state["mrs"][cid] = dict(
@@ -316,13 +328,19 @@ class Lab:
         with self._project(repo_id) as project:
             return sorted((project.lookup(cid) for cid in project.state["mrs"]), key=lambda m: m["iid"])
 
-    def set_state(self, repo_id, change_id, state):
+    def current(self, mr):
+        with self._project(mr["repo_id"]) as project:
+            return project.current(mr)
+
+    def set_state(self, repo_id, change_id, state, expected=None):
         """Simulate an external human decision. Never write to the target branch."""
         _require(state in ("opened", "closed", "merged"), "INVALID_MR_STATE")
         with self._project(repo_id) as project:
             mr = project.state["mrs"].get(change_id)
             _require(mr, "MR_NOT_FOUND")
             _require(mr["state"] == "opened" or mr["state"] == state, "CLOSED_MR")
+            if state == "merged":
+                _require(expected and expected["id"] == change_id and project.current(expected))
             mr.update(state=state)
-            project.save()
+            project.save(f'verify refs/heads/{mr["branch"]} {mr["head_sha"]}\n')
             return project.lookup(change_id)

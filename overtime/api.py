@@ -114,9 +114,14 @@ class Service(Context, Management, Workflow, Dispatch, Views):
                         and mr["head_sha"] == data["head_sha"], "MR 版本已變更")
                 require(not any(self.locked(j) and j["repo_id"] == mr["repo_id"]
                                 for j in self.active_jobs()), "仍有工作執行中")
-                current = self.lab.lookup(mr["repo_id"], mr["id"])
-                require(current and not current.get("external") and current["head_sha"] == mr["head_sha"])
-                self.lab.set_state(mr["repo_id"], mr["id"], data["state"])
+                if data["state"] == "merged":
+                    require(not self.final_check(mr), "本版尚未通過最終檢查，請重新核對")
+                try:
+                    current = self.lab.lookup(mr["repo_id"], mr["id"])
+                    require(current and not current.get("external") and current["head_sha"] == mr["head_sha"])
+                    self.lab.set_state(mr["repo_id"], mr["id"], data["state"], expected=mr)
+                except (OSError, ValueError):
+                    raise Problem("CONFLICT", "MR 或驗證狀態已變更，請重新核對") from None
                 mr.update(state=data["state"], updated_at=self.ts)
                 self.event("Mock GitLab 人工變更 MR 狀態", actor=actor)
                 return 200, dict(state=mr["state"])

@@ -15,7 +15,7 @@ Worker 領工後的操作帶入 `attempt_id`、`generation`、`epoch`、`run_id`
 | 方法與路徑 | 輸入與處理 | 成功結果 |
 |---|---|---|
 | POST /workers/register | 一次性註冊碼、裝置識別、版本、能力。中央核對簽發世代、期限、綁定範圍與未使用狀態，原子消耗註冊碼 | 201，Worker ID、綁定與可撤銷裝置授權 |
-| POST /workers/heartbeat | 版本、閒置、可用資源、授權狀態、目前 attempt_id 及已處理的停止事件 stop_acks | 200，停止旗標、待處理事件 stop_requests、政策版本、是否進入派工準備 |
+| POST /workers/heartbeat | 版本、閒置、可用資源、授權狀態、目前 attempt_id 及已處理的停止事件 stop_acks | 200，停止旗標、待處理事件 stop_requests、政策版本、是否進入派工準備及本機仍持有的 active_attempt_id |
 | POST /quota-snapshots | 本機查詢結果、時間、週期及狀態。Mock 另附單筆最低費用 minimum_usd，餘額不足者不列入配對或起始額度。失敗時餘額為 null | 200，snapshot_id、接收時間、有效期限、讀值是否有效（valid）與可否配對（eligible）。有效的零餘額可交付已結算成果，不再核可付費。不傳 CLI 原始輸出 |
 | POST /leases/claim | Worker 狀態、有效快照 ID，長輪詢 | 200，唯一執行權與規格。無工作回 204 |
 | POST /leases/{attempt_id}/renew | epoch、進度、快照 ID、階段 | 200，新期限或停止指示。失敗不得自行延長 |
@@ -29,6 +29,8 @@ Worker 領工後的操作帶入 `attempt_id`、`generation`、`epoch`、`run_id`
 | POST /workers/self/pause、POST /workers/self/resume、POST /workers/self/revoke | 僅自己的裝置。停用時關閉模型請求，撤銷後需重新註冊 | 200，生效狀態及原因 |
 
 中央依停止事件保存受影響的裝置，包含已釋放執行權的原機。Worker 處理完停止要求後，透過後續未執行工作的心跳帶回同一個 `stop_id`。只在中央收到相符的回執時列入已確認，重送不重複計數。回覆遺失或裝置離線時維持未回應。管理員提早解除限制時，其他合格裝置可恢復工作。仍未回覆的原機保留最後一筆急停通知，直到原機明確回執才可再領工。暫停新派工不會中止執行中的工作。
+
+完整階段結果若在上傳或確認時斷線，重連先比對心跳的 `active_attempt_id`、世代、裝置、週期與原期限。仍有效時，分別使用原本的兩個請求鍵補送檢查點及交付確認，中央仍會檢查執行權。此路徑不重送付費請求。
 
 ### 合成範例
 
@@ -92,7 +94,7 @@ Worker 領工後的操作帶入 `attempt_id`、`generation`、`epoch`、`run_id`
 | POST /repair-chains/{id}/reopen | 管理員核對失敗原因並提交理由和原鏈版本。原子以相符的 preview_id 建立關聯請求與新鏈，舊鏈保留。同一原鏈不能開出兩條新鏈，仍須正常取得派工授權 |
 | POST /controls、GET /controls/{id} | 全域、Repo、Worker 或工作的暫停、急停、取消與恢復。回報 stop_id、control_version、範圍及已要求、已生效或未確認狀態。取消為終態 |
 | GET /prompts、POST /prompts/{id}/versions、PATCH /prompts/{id} | 查閱、建立版本、啟停及切換生效版本 |
-| GET /merge-requests、GET /merge-requests/{id} | 統一查詢 GitLab 狀態、差異摘要、證據與網址 |
+| GET /merge-requests、GET /merge-requests/{id} | 含當版 auto_review 自動審查、ready_for_final 人工把關資格及 final_blocker 原因。reviews 是另外發起的唯讀複審。歷史證據依版本與批次查閱 |
 | POST /merge-requests/{id}/review | 以操作者本人額度建立唯讀複審。帶 preview_id、expected_head_sha，回 202 及追蹤 ID |
 | POST /merge-requests/{id}/revise | 建立附意見的原 MR 修改請求。帶 preview_id、expected_head_sha、執行時機與理由，回 202 及追蹤 ID |
 | GET /reports、GET /settings、PATCH /settings | 彙總週／月／趨勢、排程和部門參數。寫入時核對版本並稽核 |

@@ -268,6 +268,7 @@ class CentralTests(unittest.TestCase):
         w.step()
         self.app.tick()
         w.step()
+        w.step()  # automatic review
         def interrupted(task):
             self.api("/controls", dict(scope="job", action="cancel", target_id=jid))
             raise OSError()
@@ -360,8 +361,8 @@ class CentralTests(unittest.TestCase):
         self.assertEqual(w.step(), "ACTIVE")
         self.app.tick()
         done = self.drain(self.worker("second"), jid)
-        self.assertEqual(done["job"]["amount_usd"], "3.00")
-        self.assertCountEqual([a["phase"] for a in done["attempts"]], ["ANALYZE","OPTIMIZE","VERIFY"])
+        self.assertEqual(done["job"]["amount_usd"], "4.00")
+        self.assertCountEqual([a["phase"] for a in done["attempts"]], ["ANALYZE","OPTIMIZE","VERIFY","REVIEW"])
 
     def test_resume_after_stop_keeps_submitted_repair(self):
         self.select(scenario="repair")
@@ -397,7 +398,9 @@ class CentralTests(unittest.TestCase):
         self.app.tick()
         self.sign_in()
         self.app.tick()
-        self.assertEqual(self.worker("bob").step(), "WAITING")
+        bob = self.worker("bob")
+        self.assertEqual(bob.step(), "QUEUED")
+        self.assertEqual(bob.step(), "WAITING")
         while self.app.tick():
             pass
         self.assertEqual([j["job_id"] for j in self.state()["jobs"]], [jid])
@@ -417,7 +420,7 @@ class CentralTests(unittest.TestCase):
         result = self.drain(w, again)
         self.assertEqual(result["job"]["state"], "COMPLETED")
         self.assertEqual(result["job"]["repair_count"], 1)
-        self.assertCountEqual([a["phase"] for a in result["attempts"]], ["ANALYZE", "VERIFY"])
+        self.assertCountEqual([a["phase"] for a in result["attempts"]], ["ANALYZE", "VERIFY", "REVIEW"])
         first_repair = next(a for a in self.api("/jobs/"+first)["attempts"] if a["phase"]=="REPAIR")
         self.assertTrue(first_repair["round_id"])
 
@@ -473,7 +476,7 @@ class CentralTests(unittest.TestCase):
         self.app.tick()
         details = self.drain(w, jid)
         self.assertEqual(details["job"]["state"], "COMPLETED")
-        self.assertEqual(details["job"]["amount_usd"], "2.00")
+        self.assertEqual(details["job"]["amount_usd"], "3.00")
         self.assertEqual(self.state()["mrs"][0]["iid"], mr["iid"])
         self.assertNotEqual(self.state()["mrs"][0]["head_sha"], mr["head_sha"])
 
@@ -500,7 +503,7 @@ class CentralTests(unittest.TestCase):
         self.now += timedelta(seconds=130)
         self.app.tick()
         result = self.drain(self.worker("bob"), jid)
-        self.assertEqual(result["job"]["amount_usd"], "3.00")
+        self.assertEqual(result["job"]["amount_usd"], "4.00")
         self.assertEqual(len(self.state()["mrs"]), 1)
 
     def test_revise_cancelled_after_delivery_waits_for_next_scheduled_claim(self):
@@ -521,7 +524,7 @@ class CentralTests(unittest.TestCase):
         self.app.tick()
         result = self.drain(self.worker("bob"), scheduled)
         self.assertEqual(result["job"]["state"], "COMPLETED")
-        self.assertEqual(result["job"]["amount_usd"], "1.00")
+        self.assertEqual(result["job"]["amount_usd"], "2.00")
         self.assertEqual(self.state()["mrs"][0]["iid"], mr["iid"])
         self.assertNotEqual(self.state()["mrs"][0]["head_sha"], mr["head_sha"])
 
@@ -568,7 +571,7 @@ class CentralTests(unittest.TestCase):
                 self.app.tick()
                 other = self.worker("second-"+event)
                 details = self.drain(other, jid)
-                self.assertEqual(details["job"]["amount_usd"], "3.00")
+                self.assertEqual(details["job"]["amount_usd"], "4.00")
                 mr = next(m for m in self.state()["mrs"] if m["job_id"] == jid)
                 self.api("/mock-gitlab/"+mr["id"]+"/state", dict(state="closed", head_sha=mr["head_sha"]))
                 other.pause()
@@ -633,6 +636,7 @@ class CentralTests(unittest.TestCase):
         w.step()
         self.app.tick()
         w.step()
+        w.step()  # automatic review before the weekly deadline
         self.now += timedelta(days=3)
         self.sign_in()
         self.app.tick()   # Monday summary precedes the delayed CI result
@@ -648,7 +652,7 @@ class CentralTests(unittest.TestCase):
         self.assertEqual((weekly["mr_count"], weekly["merged"], weekly["completed"]), (1, 1, 1))
         self.assertEqual(weekly["generated_at"], first["generated_at"])
         self.assertEqual(weekly["updated_at"], iso(self.now))
-        self.assertEqual(live["jobs"][0]["amount_usd"], "3.00")
+        self.assertEqual(live["jobs"][0]["amount_usd"], "4.00")
         self.assertFalse(set(weekly) & {"starting_usd", "usage_percent", "spent_usd"})
 
     def test_weekly_unknown_is_revised_after_receipt_without_inference(self):
@@ -723,15 +727,16 @@ class CentralTests(unittest.TestCase):
         self.assertEqual(a.step(), "NO_WORK")
         self.assertEqual(b.step(), "WAITING")
         self.app.tick()
+        self.assertEqual(b.step(), "QUEUED")
         self.assertEqual(b.step(), "WAITING")
         while self.app.tick():
             pass
         report = self.state()["reports"][0]
         self.assertEqual((report["starting_usd"], report["spent_usd"], report["usage_percent"]),
-                         ("123.00", "3.50", 2.85))
+                         ("123.00", "4.50", 3.66))
         self.assertEqual(report["mr_count"], 1)
         self.assertEqual(report["unreadable_accounts"], 1)
-        self.assertEqual(report["remaining_usd"], "119.50")
+        self.assertEqual(report["remaining_usd"], "118.50")
         self.assertTrue(report["last_balance_at"])
         self.assertEqual(report["handoffs"], 1)
 
@@ -831,7 +836,7 @@ class CentralTests(unittest.TestCase):
         result = self.api("/jobs", dict(data, preview_id=p["preview_id"]))
         for group in ("week", "month"):
             r = self.app.request("GET", "/reports", session=self.session, query={"group":group})[1]["reports"][0]
-            self.assertEqual((r["completed"], r["usage_percent"]), (1, 75.0))
+            self.assertEqual((r["completed"], r["usage_percent"]), (1, 82.04))
         self.assertEqual(p["new_repos"], [])
         self.assertEqual(p["skipped_repos"], ["search-api"])
         self.assertEqual(result["job_ids"], [])
@@ -840,7 +845,7 @@ class CentralTests(unittest.TestCase):
         self.app.tick()
         self.assertEqual([j["job_id"] for j in self.state()["jobs"]], [jid])
         summary = self.app.request("GET", "/reports", session=self.session, query={"group":"week"})[1]
-        self.assertEqual(summary["reports"][0]["usage_percent"], 75.0)
+        self.assertEqual(summary["reports"][0]["usage_percent"], 82.04)
 
     def test_preview_all_rechecks_catalog_but_explicit_target_stays_scoped(self):
         self.select()
@@ -1617,7 +1622,7 @@ class CentralTests(unittest.TestCase):
         self.assertEqual(weekly["cycle_id"], first["cycle_id"])
         self.assertEqual(weekly["unreadable_accounts"], 1)
 
-    def test_final_verification_read_error_counts_in_original_report(self):
+    def test_final_review_read_error_counts_in_original_report(self):
         self.select()
         self.now += timedelta(minutes=1)
         self.app.tick()
@@ -1625,7 +1630,7 @@ class CentralTests(unittest.TestCase):
         post = alice.client.post
         def fail_last_lookup(path, body, **kwargs):
             result = post(path, body, **kwargs)
-            if path.endswith("/result") and alice.task["phase"] == "VERIFY":
+            if path.endswith("/result") and alice.task["phase"] == "REVIEW":
                 alice.mocks["quota"] = "failed"
             return result
         alice.client.post = fail_last_lookup
@@ -1662,7 +1667,7 @@ class CentralTests(unittest.TestCase):
         self.select("reports")
         alice = self.worker("alice", remaining_usd="23.00")
         self.drain(alice, self.start())
-        self.assertEqual(self.state()["workers"][0]["remaining_usd"], "20.00")
+        self.assertEqual(self.state()["workers"][0]["remaining_usd"], "19.00")
         self.now += timedelta(seconds=10)
         bob = self.worker("bob", remaining_usd="10.00")
         self.drain(bob, self.start(repo_id="reports"))
@@ -1832,6 +1837,85 @@ class CentralTests(unittest.TestCase):
         self.sign_in()
         self.assertTrue(all(r["expired"] for r in self.state()["reports"]))
 
+    def test_green_tests_do_not_override_review_findings(self):
+        self.select(scenario="review_repair")
+        w = self.worker()
+        jid = self.start()
+        w.step()
+        w.step()
+        self.app.tick()
+        self.assertEqual(w.step(), "QUEUED")
+        self.assertEqual(self.state()["jobs"][0]["phase"], "REVIEW")
+        self.assertEqual(w.step(), "QUEUED")
+        self.assertFalse(self.app.tick())
+        self.assertFalse(self.app.lab.list_mrs("search-api"))
+        failed = self.api("/jobs/"+jid)
+        self.assertEqual(failed["job"]["phase"], "REPAIR")
+        change = failed["changes"][0]
+        self.assertEqual(change["validation"]["failed"], 0)
+        rejection = change["auto_review"]
+        self.assertEqual(rejection["findings"][0]["path"], "regression_sort.py")
+        self.assertIn("常數斷言", rejection["findings"][0]["detail"])
+        done = self.drain(self.worker("bob"), jid)
+        self.assertEqual(done["job"]["repair_count"], 1)
+        self.assertEqual(done["changes"][0]["rejected_reviews"], [rejection])
+        mr = self.state()["mrs"][0]
+        self.assertTrue(mr["ready_for_final"])
+        self.assertNotEqual(rejection["candidate_sha"], mr["head_sha"])
+        self.assertEqual(mr["head_sha"], mr["auto_review"]["candidate_sha"])
+        self.assertEqual(mr["head_sha"], mr["ci"]["candidate_sha"])
+        self.assertEqual(sum(a["phase"] == "REVIEW" for a in done["attempts"]), 2)
+        self.assertEqual(sum(a["phase"] == "VERIFY" for a in done["attempts"]), 2)
+        self.assertEqual(mr["state"], "opened")
+        extra = self.start(action="review", mr_id=mr["id"], expected_head_sha=mr["head_sha"])
+        self.assertFalse(self.state()["mrs"][0]["ready_for_final"])
+        self.assertEqual(self.drain(w, extra)["job"]["state"], "COMPLETED")
+        self.assertTrue(self.state()["mrs"][0]["ready_for_final"])
+
+    def test_missing_review_evidence_never_publishes(self):
+        self.select()
+        w = self.worker()
+        original = w.runner
+        def remove_review(task, *args):
+            result = original(task, *args)
+            if task["phase"] == "REVIEW":
+                result["validation"].pop("review")
+            return result
+        w.runner = remove_review
+        jid = self.start()
+        for _ in range(7):
+            w.step()
+            self.app.tick()
+            self.now += timedelta(seconds=10)
+        self.assertEqual(self.api("/jobs/"+jid)["job"]["state"], "FAILED")
+        self.assertEqual(self.app.lab.list_mrs("search-api"), [])
+
+    def test_final_gate_rejects_stale_or_incomplete_evidence_and_branch_moves(self):
+        self.select()
+        w = self.worker()
+        self.drain(w, self.start())
+        mr = self.state()["mrs"][0]
+        path = "/merge-requests/" + mr["id"]
+        merge = "/mock-gitlab/" + mr["id"] + "/state"
+        request = dict(state="merged", head_sha=mr["head_sha"])
+        self.assertTrue(self.api(path)["ready_for_final"])
+        for key, value in (("auto_review", {}), ("auto_review", dict(mr["auto_review"], revision_id="old")),
+                           ("ci", dict(mr["ci"], jobs=[])), ("validation", dict(mr["validation"], failed=1))):
+            with self.subTest(key=key):
+                with self.app.store.transaction() as tx:
+                    tx["mrs"][mr["id"]][key] = value
+                self.assertFalse(self.api(path)["ready_for_final"])
+                with self.assertRaises(Problem):
+                    self.api(merge, request)
+                with self.app.store.transaction() as tx:
+                    tx["mrs"][mr["id"]][key] = mr[key]
+        with self.app.lab._project("search-api") as project:
+            project.git("update-ref", "refs/heads/main", mr["head_sha"], mr["base_sha"])
+        self.assertFalse(self.state()["mrs"][0]["ready_for_final"])
+        with self.assertRaises(Problem):
+            self.api(merge, request)
+        self.assertEqual(self.app.lab.lookup("search-api", mr["id"])["state"], "opened")
+
     def test_unsafe_candidate_cannot_reach_gitlab(self):
         w = self.worker()
         self.select(scenario="unsafe")
@@ -1850,6 +1934,11 @@ class CentralTests(unittest.TestCase):
         self.assertEqual(len(updated),1)
         self.assertEqual(updated[0]["iid"],mr["iid"])
         self.assertNotEqual(updated[0]["head_sha"],mr["head_sha"])
+        self.assertTrue(updated[0]["ready_for_final"])
+        history = self.api("/merge-requests/"+mr["id"])["history"]
+        self.assertEqual([h["auto_review"]["candidate_sha"] for h in history],
+                         [mr["head_sha"], updated[0]["head_sha"]])
+        self.assertNotEqual(history[0]["auto_review"]["session_id"], history[1]["auto_review"]["session_id"])
         reports = self.state()["reports"]
         self.assertEqual(sum(r["updated_mrs"] for r in reports), 1)
         self.assertEqual(sum(r["mr_count"] for r in reports), 1)
@@ -1898,6 +1987,7 @@ class CentralTests(unittest.TestCase):
             w.step()
         self.app.tick()
         w.step()
+        w.step()
         self.app.tick()
         self.assertEqual(self.state()["jobs"][0]["phase"], "PUBLISH")
         class Unsafe(Catalog):
@@ -1922,11 +2012,13 @@ class CentralTests(unittest.TestCase):
         self.select()
         jid = self.start()
         a = self.worker("first", remaining_usd="83.40",cost_usd="35.00")
-        b = self.worker("second",remaining_usd="19.60",cost_usd="7.25")
+        b = self.worker("second",remaining_usd="19.60",cost_usd="4.00")
         self.assertEqual(a.step(),"QUEUED")
         self.assertEqual(self.start(), jid)  # another preview reuses the active scan
         self.assertEqual(a.step(),"WAITING")
         self.app.tick()
+        self.assertEqual(b.step(),"QUEUED")
+        b.mocks["cost_usd"] = "3.25"  # T27: two paid stages share the original $7.25
         self.assertEqual(b.step(),"WAITING")
         while self.app.tick():
             pass
@@ -1958,6 +2050,7 @@ class CentralTests(unittest.TestCase):
         w.step()
         w.step()
         self.app.tick()
+        w.step()
         w.step()
         self.app.tick()
         original = self.app.lab.publish

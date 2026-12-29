@@ -83,7 +83,7 @@ def prune(ctx):
             db["jobs"][key] = None
     for mr in db["mrs"].values():
         if mr["state"] in ("closed", "merged") and mr["updated_at"] <= day180:
-            mr.update(patch="", validation={}, benchmark={}, reviews=[], ci={})
+            mr.update(patch="", validation={}, benchmark={}, reviews=[], ci={}, auto_review={})
     ctx.meta["last_prune"] = ctx.ts
 
 

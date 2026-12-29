@@ -87,6 +87,10 @@ class Workflow:
                  checkpoint_id=None, deadline=cycle["deadline"], retries=0)
         if mr:
             j["enabled_steps"] = mr["enabled_steps"][:]
+            if kind == "review":
+                # An extra read-only review inspects the published bytes, with
+                # no failure injection from the next editable scenario.
+                j["scenario"] = "normal"
         self.db["jobs"][jid] = j
         for plan in plans:
             key = self.issue_key(repo, plan)
@@ -257,6 +261,7 @@ class Workflow:
         phase = j["phase"]
         return dict(job_id=j["job_id"], repo_id=j["repo_id"], base_sha=j["base_sha"],
                     phase=phase, scenario=j["scenario"], module=c["module"], kind=c["kind"],
+                    automatic=phase == "REVIEW" and j["kind"] != "review",
                     step=c["step"], change_id=c["change_id"], model=j["model"],
                     repair_count=c["repair_count"], enabled_steps=j["enabled_steps"],
                     reason=c.get("failure") if phase == "REPAIR" else j["instruction"],
@@ -271,8 +276,22 @@ class Workflow:
         phase, c = j["phase"], self.current_change(j)
         verdict, summary = result["verdict"], result["summary"]
         a.update(outcome=verdict, ended_at=self.ts)
+        j["last_checkpoint"] = dict(phase=phase, module=c["module"], created_at=self.ts,
+                                    attempt_id=a["attempt_id"], verdict=verdict)
         j.update(attempt_id=None, worker_id=None, checkpoint_id=None, retries=0)
-        if phase == "REVIEW":
+        if phase == "REVIEW" and j["kind"] != "review":
+            review = dict(runner.review_record(result), created_at=self.ts)
+            c["auto_review"] = review
+            if verdict == "pass":
+                self.event(c["module"] + " · 自動審查通過，等待獨立 CI", j)
+                c["validation_id"] = uid("ci")
+                self.operation(j, "CI")
+            elif verdict == "fail":
+                c.setdefault("rejected_reviews", []).append(review)
+                self.failure(j, "自動審查未通過 · " + summary)
+            else:
+                self.next_change(j, "FAILED", "自動審查無法判定 · " + summary, "unknown")
+        elif phase == "REVIEW":
             mr = self.db["mrs"][j["mr_id"]]
             current = self.lab.lookup(j["repo_id"], mr["id"])
             if not current or current["head_sha"] != j["previous_sha"] or current["state"] != "opened":
@@ -292,8 +311,8 @@ class Workflow:
                      benchmark=result["benchmark"], summary=summary)
             if verdict == "pass":
                 c["verified"] = [c["revision_id"], c["candidate_sha"], j["base_sha"]]
-                c["validation_id"] = uid("ci")
-                self.operation(j, "CI")
+                c["state"] = "REVIEW"
+                self.set_phase(j, "REVIEW")
             elif verdict == "fail":
                 self.failure(j, summary)
             else:
@@ -302,7 +321,9 @@ class Workflow:
             self.db["issues"][c["issue_key"]]["submitted"] = True
             c.update(patch=result["patch"], benchmark=result["benchmark"], summary=summary,
                      revision_id=uid("rev"), candidate_sha="", validation_id="",
-                     verify_session=None, verified=None, producer=a["session_id"])
+                     validation={}, verify_session=None, verified=None, producer=a["session_id"])
+            c.pop("auto_review", None)
+            c.pop("ci", None)
             self.operation(j, "FREEZE")
         elif phase == "REPAIR":
             self.failure(j, summary)
@@ -349,17 +370,32 @@ class Workflow:
                 self.event(j["reason"], j, "warning")
                 continue
             if op["action"] != "FREEZE":
-                if c.get("verified") != [c["revision_id"], c["candidate_sha"], j["base_sha"]]:
+                if (c.get("verified") != [c["revision_id"], c["candidate_sha"], j["base_sha"]]
+                        or not self.review_ok(op["task"], c)):
                     op.update(state="blocked")
+                    j["reason"] = "缺少同版本的獨立驗證或自動審查，暫停發佈"
                     continue
                 if op["action"] == "PUBLISH" and not self.ci_ok(c, op["task"], c["ci"]):
                     op.update(state="blocked")
                     continue
+                if op["action"] == "PUBLISH":
+                    op["task"]["auto_review"] = c["auto_review"]
             op.update(state="running", claimed_at=self.ts, attempts=op["attempts"]+1)
             result = c.get("ci") if op["action"] == "PUBLISH" else dict(
                 patch=c["patch"], benchmark=c["benchmark"], summary=c["summary"])
             return op, result
         return None
+
+    @staticmethod
+    def review_ok(task, change):
+        review = change.get("auto_review") or {}
+        verified = change.get("validation") or {}
+        sessions = (change.get("producer"), verified.get("session_id"), review.get("session_id"))
+        return (all(sessions) and len(set(sessions)) == 3
+                and all(verified.get(k) == task[k] and task[k]
+                        for k in ("base_sha", "candidate_sha", "revision_id", "profile_digest"))
+                and runner.evidence_ok(task, verified)
+                and runner.review_evidence_ok(task, review))
 
     @staticmethod
     def ci_ok(c, task, result):
@@ -415,7 +451,8 @@ class Workflow:
             mr = self.db["mrs"].get(key, dict(id=key, reviews=[], history=[], created_at=self.ts))
             mr.update(result)
             mr.update(repo_id=j["repo_id"], job_id=j["job_id"], step=c["step"], kind=c["kind"],
-                      enabled_steps=j["enabled_steps"],
+                      enabled_steps=j["enabled_steps"], config_version=j["config_version"],
+                      producer=c["producer"], auto_review=c["auto_review"],
                       module=c["module"], updated_at=self.ts, summary=c["summary"],
                       patch=c["patch"], validation=c["validation"], benchmark=c["benchmark"],
                       ci=c["ci"]["validation"], cycle_id=mr.get("cycle_id", j["cycle_id"]))

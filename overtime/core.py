@@ -20,12 +20,12 @@ PROMPTS = {
     "OPTIMIZE": "限定核准範圍。挑戰 100 倍加速及減少 50% 重複量，維持功能、權限、交易與工作量。量測、找反例並提交最小差異。既有錯誤分開處理。",
     "VERIFY": "獨立重建兩版，唯讀驗證正常和邊界行為、資源與可重現的收益，不採信前次結論。",
     "REPAIR": "重現失敗並修正根因。不得降低驗收門檻。產生候選交由新 Session 重驗。",
-    "REVIEW": "針對指定版本唯讀審查，列出證據、限制、問題與重現方式，不修改檔案。",
+    "REVIEW": "唯讀審查指定版本的程式碼和測試差異。檢查公開介面、額外副作用與斷言，列出位置、影響、證據及未涵蓋範圍，不修改檔案。",
 }
 SETTINGS = dict(version=1, enabled=True, weekday=4, hour=20, minute=0, timezone="Asia/Taipei",
                 duration_hours=60, buffer_minutes=10, near_usd="10.00", model="mock-fast",
                 worker_version="")
-SCENARIOS = {"normal", "repair", "broken", "no_gain", "ambiguous", "ci_fail", "unsafe"}
+SCENARIOS = {"normal", "repair", "broken", "no_gain", "ambiguous", "ci_fail", "unsafe", "review_repair"}
 FINAL = {"COMPLETED", "FAILED", "CANCELLED"}
 UNRESOLVED = {"inflight", "unknown"}
 

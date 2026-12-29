@@ -17,7 +17,7 @@ const reasons = {
 const reason = w => w.pending_stop ? "等待原機確認停止" : reasons[w.reason] || w.auth_state || w.auth_status || w.reason || "未知";
 const scenarios = {
   normal: "正常改善", repair: "修復後通過", broken: "修復耗盡", no_gain: "沒有改善",
-  ambiguous: "需求不明", ci_fail: "CI 失敗", unsafe: "環境不安全",
+  ambiguous: "需求不明", ci_fail: "CI 失敗", unsafe: "環境不安全", review_repair: "測試通過但自動審查要求修復",
 };
 
 export function register() {

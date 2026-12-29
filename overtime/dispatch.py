@@ -73,6 +73,7 @@ class Dispatch:
                 self.interrupted(active, self.db["attempts"][active["attempt_id"]], reason)
         prepare = not stop and bool(w["idle"] and self.eligible_jobs(w))
         return 200, dict(worker_id=w["worker_id"], server_time=self.ts, prepare=prepare,
+                         active_attempt_id=active["attempt_id"] if active else None,
                          stop=stop, stop_requests=requests,
                          reason=reason, period_id=self.period, near_usd=self.settings["near_usd"],
                          generation=self.meta["generation"], control_version=w["control_version"],
@@ -502,6 +503,7 @@ class Dispatch:
             base_sha=j["base_sha"], phase=a["phase"], result=result)
         j["checkpoint_id"] = cp
         a["sequence"] = seq
+        self.event(f'{a["phase"]} · 已保存斷點，等待確認', j)
         return 201, dict(checkpoint_id=cp, digest=h)
 
     def interrupted(self, j, a, code):
@@ -557,6 +559,17 @@ class Dispatch:
                     and v.get("candidate_sha") == c["candidate_sha"]
                     and v.get("revision_id") == c["revision_id"],
                     "驗證版本不符", "INVALID_RESPONSE")
-            if result["verdict"] == "pass":
+            if a["phase"] == "REVIEW" and j["kind"] != "review":
+                task = self.task_data(j)
+                require(a["session_id"] != c.get("verify_session")
+                        and isinstance(v.get("review", {}), dict)
+                        and v.get("profile_digest") == task["profile_digest"],
+                        "審查版本不符", "INVALID_RESPONSE")
+                if result["verdict"] in ("pass", "fail"):
+                    expected = runner.review_patch(task, c["patch"])
+                    require(v.get("review") == expected and
+                            (result["verdict"] == "pass") == (not expected["findings"]),
+                            "程式碼審查證據不符", "INVALID_RESPONSE")
+            elif result["verdict"] == "pass":
                 require(runner.evidence_ok(self.task_data(j), v), "驗證不足", "INVALID_RESPONSE")
         return result
